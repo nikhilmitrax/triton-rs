@@ -1,0 +1,1290 @@
+//! # ast_walker
+//!
+//! Walks a `syn` AST (from `triton_module!` or `#[triton_kernel]`) and
+//! drives the [`IRBuilder`] to emit structured MLIR.
+//!
+//! This replaces the legacy string-based `MlirGenerator` with a proper
+//! AST visitor that uses the typed builder API.
+
+use quote::quote;
+use syn::{BinOp, Expr, Lit, Stmt};
+
+use crate::ir_builder::IRBuilder;
+use crate::types::TritonType;
+
+use std::collections::HashSet;
+
+// ═════════════════════════════════════════════════════════════════════
+// AstWalker
+// ═════════════════════════════════════════════════════════════════════
+
+/// Walks `syn` ASTs and translates them to MLIR via an [`IRBuilder`].
+///
+/// Holds a mutable reference to an `IRBuilder`, into which it pushes
+/// operations as it traverses the Rust function bodies.
+pub struct AstWalker<'a> {
+    /// The builder used to construct MLIR operations.
+    pub builder: &'a mut IRBuilder,
+}
+
+impl<'a> AstWalker<'a> {
+    /// Create a new walker targeting the given builder.
+    pub fn new(builder: &'a mut IRBuilder) -> Self {
+        Self { builder }
+    }
+
+    // ── Function-level walk ──────────────────────────────────────────
+
+    /// Walk an entire `syn::ItemFn`, emitting a complete MLIR function.
+    ///
+    /// 1. Extracts the signature and maps Rust types → `TritonType`.
+    /// 2. Calls `builder.begin_function()` to open a new MLIR function.
+    /// 3. Registers argument names in the symbol table so that
+    ///    `Expr::Path` lookups resolve them.
+    /// 4. Walks every statement in the function body.
+    /// 5. Calls `builder.end_function(None)` to emit `tt.return`.
+    pub fn walk_fn(&mut self, func: &syn::ItemFn, is_public: bool) {
+        let fn_name = func.sig.ident.to_string();
+
+        // ── Build the parameter list ─────────────────────────────────
+        let mut args: Vec<(String, TritonType)> = Vec::new();
+        let mut param_names: Vec<String> = Vec::new();
+
+        for (i, arg) in func.sig.inputs.iter().enumerate() {
+            if let syn::FnArg::Typed(pat_type) = arg {
+                let pat = &pat_type.pat;
+                let rust_name = quote!(#pat).to_string().trim().to_string();
+                let ty = rust_type_to_triton(&pat_type.ty);
+                let ssa_id = format!("%arg{}", i);
+
+                args.push((ssa_id, ty));
+                param_names.push(rust_name);
+            }
+        }
+
+        // ── Map return type ──────────────────────────────────────────
+        let ret_type = match &func.sig.output {
+            syn::ReturnType::Default => TritonType::Void,
+            syn::ReturnType::Type(_, ty) => rust_type_to_triton(ty),
+        };
+
+        // ── Open the function in the builder ─────────────────────────
+        self.builder
+            .begin_function(&fn_name, args.clone(), ret_type, is_public);
+
+        // ── Register argument names in symbol table ──────────────────
+        // `begin_function` already inserts the SSA ids, but we also
+        // need the *Rust* parameter names to resolve `Expr::Path`.
+        for (i, name) in param_names.iter().enumerate() {
+            let (ssa_id, ty) = &args[i];
+            self.builder
+                .symbols
+                .insert_var(name, ssa_id.clone(), ty.clone());
+        }
+
+        // ── Walk body statements ─────────────────────────────────────
+        for stmt in &func.block.stmts {
+            self.walk_stmt(stmt);
+        }
+
+        // ── Close the function ───────────────────────────────────────
+        self.builder.end_function(None);
+    }
+
+    // ── Statement-level walk ─────────────────────────────────────────
+
+    /// Walk a single statement.
+    ///
+    /// - `let x = <expr>;` → evaluate the expression and bind `x` in
+    ///   the symbol table.
+    /// - Expression statements → evaluate for side effects (e.g.
+    ///   `triton::store(...);`).
+    pub fn walk_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Local(local) => {
+                if let Some(init) = &local.init {
+                    let pat = &local.pat;
+                    let var_name = quote!(#pat).to_string().trim().to_string();
+                    // Strip leading `mut ` or `_` (e.g. `let mut x = ...`, `let _x = ...`).
+                    let var_name = var_name
+                        .strip_prefix("mut ")
+                        .unwrap_or(&var_name)
+                        .trim_start_matches('_')
+                        .to_string();
+
+                    let (ssa_id, ty) = self.walk_expr(&init.expr);
+
+                    // Register the new variable in the symbol table.
+                    self.builder
+                        .symbols
+                        .insert_var(&var_name, ssa_id, ty);
+                }
+            }
+            Stmt::Expr(expr, _semi) => {
+                // Handle assignments: `acc = acc + val;`
+                if let Expr::Assign(assign) = expr {
+                    let lhs_name = expr_to_var_name(&assign.left);
+                    let (rhs_id, rhs_ty) = self.walk_expr(&assign.right);
+                    if let Some(name) = lhs_name {
+                        self.builder
+                            .symbols
+                            .insert_var(&name, rhs_id, rhs_ty);
+                    }
+                } else {
+                    self.walk_expr(expr);
+                }
+            }
+            _ => {
+                // Items, macros, etc. — silently skip.
+            }
+        }
+    }
+
+    // ── Expression-level walk ────────────────────────────────────────
+
+    /// Walk an expression, emitting MLIR operations and returning the
+    /// SSA id and type of the result.
+    pub fn walk_expr(&mut self, expr: &Expr) -> (String, TritonType) {
+        match expr {
+            // ── Variable reference ───────────────────────────────────
+            Expr::Path(path) => {
+                let name = path_to_string(path);
+                if let Some(var) = self.builder.symbols.lookup_var(&name) {
+                    (var.id, var.ty)
+                } else {
+                    // Try the full path as a fallback (for qualified names).
+                    let full = path_to_full_string(path);
+                    if let Some(var) = self.builder.symbols.lookup_var(&full) {
+                        (var.id, var.ty)
+                    } else {
+                        (format!("/* unresolved: {} */", name), TritonType::Void)
+                    }
+                }
+            }
+
+            // ── Binary operations (+, -, *, <) ───────────────────────
+            Expr::Binary(bin) => self.walk_binary(bin),
+
+            // ── Function calls ───────────────────────────────────────
+            Expr::Call(call) => self.walk_call(call),
+
+            // ── Literals (42, 3.14) ──────────────────────────────────
+            Expr::Lit(expr_lit) => self.walk_literal(&expr_lit.lit),
+
+            // ── Reference expressions (&x, &mut x) ──────────────────
+            Expr::Reference(ref_expr) => self.walk_expr(&ref_expr.expr),
+
+            // ── Method calls (e.g. x.expand_dims(1), x.splat()) ──────
+            Expr::MethodCall(method) => self.walk_method_call(method),
+
+            // ── For loops ────────────────────────────────────────────
+            Expr::ForLoop(for_loop) => self.walk_for_loop(for_loop),
+
+            // ── Fallback ─────────────────────────────────────────────
+            other => {
+                let s = quote!(#other).to_string();
+                (
+                    format!("/* unsupported expr: {} */", s),
+                    TritonType::Void,
+                )
+            }
+        }
+    }
+
+    // ── Binary expression handling ───────────────────────────────────
+
+    fn walk_binary(&mut self, bin: &syn::ExprBinary) -> (String, TritonType) {
+        let (mut lhs_id, mut lhs_ty) = self.walk_expr(&bin.left);
+        let (mut rhs_id, mut rhs_ty) = self.walk_expr(&bin.right);
+
+        // ── Pointer arithmetic: ptr + offset → tt.addptr ─────────────
+        if matches!(bin.op, BinOp::Add(_)) && lhs_ty.is_ptr() {
+            return self.emit_addptr(&lhs_id, &lhs_ty, &rhs_id, &rhs_ty);
+        }
+
+        // ── Auto-splat / auto-broadcast to make types match ──────────
+        let result_ty = self.coerce_binary_operands(
+            &mut lhs_id, &mut lhs_ty,
+            &mut rhs_id, &mut rhs_ty,
+        );
+
+        // ── Determine float vs int from the element type ─────────────
+        let is_float = result_ty.is_float_elem();
+
+        match bin.op {
+            BinOp::Add(_) => {
+                let r = if is_float {
+                    self.builder.build_addf(&lhs_id, &rhs_id, result_ty.clone())
+                } else {
+                    self.builder.build_addi(&lhs_id, &rhs_id, result_ty.clone())
+                };
+                (r, result_ty)
+            }
+            BinOp::Sub(_) => {
+                let r = if is_float {
+                    self.builder.build_subf(&lhs_id, &rhs_id, result_ty.clone())
+                } else {
+                    self.builder.build_subi(&lhs_id, &rhs_id, result_ty.clone())
+                };
+                (r, result_ty)
+            }
+            BinOp::Mul(_) => {
+                let r = if is_float {
+                    self.builder.build_mulf(&lhs_id, &rhs_id, result_ty.clone())
+                } else {
+                    self.builder.build_muli(&lhs_id, &rhs_id, result_ty.clone())
+                };
+                (r, result_ty)
+            }
+            BinOp::Lt(_) => {
+                // Result of comparison: same shape but i1 element type
+                // For now emit with same type as operands (Triton handles this)
+                let res = self.builder.build_cmpi("slt", &lhs_id, &rhs_id, result_ty.clone());
+                (res, result_ty)
+            }
+            _ => {
+                let op = &bin.op;
+                let op_str = quote!(#op).to_string();
+                (
+                    format!("/* unsupported op: {} */", op_str),
+                    TritonType::Void,
+                )
+            }
+        }
+    }
+
+    /// Coerce binary operands to matching types via splat/broadcast.
+    ///
+    /// Handles three cases:
+    /// 1. Both same type → no-op
+    /// 2. One scalar, one tensor → splat the scalar
+    /// 3. Both tensors with broadcastable shapes → broadcast both
+    fn coerce_binary_operands(
+        &mut self,
+        lhs_id: &mut String,
+        lhs_ty: &mut TritonType,
+        rhs_id: &mut String,
+        rhs_ty: &mut TritonType,
+    ) -> TritonType {
+        use crate::types::broadcast_shapes;
+
+        match (lhs_ty.clone(), rhs_ty.clone()) {
+            // Same type — nothing to do
+            (ref a, ref b) if a == b => a.clone(),
+
+            // Scalar + Tensor → splat the scalar to match tensor shape
+            (ref scalar, TritonType::Tensor(ref shape, _)) if scalar.is_scalar() => {
+                let (new_id, new_ty) = self.builder.build_splat(
+                    lhs_id, scalar.clone(), shape.clone(),
+                );
+                *lhs_id = new_id;
+                *lhs_ty = new_ty;
+                rhs_ty.clone()
+            }
+
+            // Tensor + Scalar → splat the scalar to match tensor shape
+            (TritonType::Tensor(ref shape, _), ref scalar) if scalar.is_scalar() => {
+                let (new_id, new_ty) = self.builder.build_splat(
+                    rhs_id, scalar.clone(), shape.clone(),
+                );
+                *rhs_id = new_id;
+                *rhs_ty = new_ty;
+                lhs_ty.clone()
+            }
+
+            // Both tensors — try broadcasting
+            (TritonType::Tensor(ref sa, ref ea), TritonType::Tensor(ref sb, ref eb))
+                if ea == eb =>
+            {
+                if sa == sb {
+                    return lhs_ty.clone(); // Already matching
+                }
+                if let Some(target_shape) = broadcast_shapes(sa, sb) {
+                    // Broadcast LHS if needed
+                    if sa != &target_shape {
+                        let (new_id, new_ty) = self.builder.build_broadcast(
+                            lhs_id, lhs_ty.clone(), target_shape.clone(),
+                        );
+                        *lhs_id = new_id;
+                        *lhs_ty = new_ty;
+                    }
+                    // Broadcast RHS if needed
+                    if sb != &target_shape {
+                        let (new_id, new_ty) = self.builder.build_broadcast(
+                            rhs_id, rhs_ty.clone(), target_shape.clone(),
+                        );
+                        *rhs_id = new_id;
+                        *rhs_ty = new_ty;
+                    }
+                    lhs_ty.clone()
+                } else {
+                    // Incompatible shapes — fallback to LHS type
+                    lhs_ty.clone()
+                }
+            }
+
+            // Fallback
+            _ => lhs_ty.clone(),
+        }
+    }
+
+    /// Emit pointer + offset arithmetic.
+    ///
+    /// When offset is a tensor, splats the pointer to a tensor of pointers,
+    /// then calls `tt.addptr`. Returns `Tensor(shape, Ptr(elem))`.
+    fn emit_addptr(
+        &mut self,
+        ptr_id: &str,
+        ptr_ty: &TritonType,
+        offset_id: &str,
+        offset_ty: &TritonType,
+    ) -> (String, TritonType) {
+        let elem_ty = ptr_ty.unwrap_ptr_elem();
+
+        match offset_ty {
+            // Tensor offset → splat ptr to tensor of ptrs, then addptr
+            TritonType::Tensor(shape, _) => {
+                let ptr_tensor_ty = TritonType::Tensor(
+                    shape.clone(),
+                    Box::new(TritonType::Ptr(Box::new(elem_ty.clone()))),
+                );
+                let (splat_id, _) = self.builder.build_splat(
+                    ptr_id,
+                    ptr_ty.clone(),
+                    shape.clone(),
+                );
+                let res = self.builder.build_addptr(
+                    &splat_id, offset_id, ptr_tensor_ty.clone(), offset_ty.clone(),
+                );
+                (res, ptr_tensor_ty)
+            }
+            // Scalar offset → regular addptr
+            _ => {
+                let scalar_ptr_ty = TritonType::Ptr(Box::new(elem_ty.clone()));
+                let res = self.builder.build_addptr(
+                    ptr_id, offset_id, scalar_ptr_ty.clone(), offset_ty.clone(),
+                );
+                (res, scalar_ptr_ty)
+            }
+        }
+    }
+
+    // ── Function call handling ───────────────────────────────────────
+
+    fn walk_call(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let func_expr = &call.func;
+        let func_str = quote!(#func_expr).to_string();
+        // Normalize whitespace for reliable matching.
+        let func_str = func_str.replace(' ', "");
+
+        if func_str.contains("program_id") {
+            self.walk_program_id(call)
+        } else if func_str.contains("arange") {
+            self.walk_arange(call)
+        } else if func_str.contains("zeros") {
+            self.walk_zeros(call)
+        } else if func_str.contains("dot") {
+            self.walk_dot(call)
+        } else if func_str.contains("load") {
+            self.walk_load(call)
+        } else if func_str.contains("store") {
+            self.walk_store(call);
+            (String::new(), TritonType::Void)
+        } else if func_str.contains("range") {
+            // triton::range(start, end, step) — used in for loops but
+            // also valid standalone as tt.make_range.
+            self.walk_arange(call)
+        } else {
+            // Generic device function call.
+            self.walk_generic_call(call, &func_str)
+        }
+    }
+
+    fn walk_program_id(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let axis = if let Some(arg) = call.args.first() {
+            if let Expr::Lit(lit) = arg {
+                if let Lit::Int(int_lit) = &lit.lit {
+                    match int_lit.base10_digits() {
+                        "0" => "x",
+                        "1" => "y",
+                        "2" => "z",
+                        _ => "x",
+                    }
+                } else {
+                    "x"
+                }
+            } else {
+                "x"
+            }
+        } else {
+            "x"
+        };
+
+        let res = self.builder.build_get_program_id(axis);
+        (res, TritonType::I32)
+    }
+
+    fn walk_load(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.is_empty() {
+            return ("/* load: no args */".to_string(), TritonType::Void);
+        }
+
+        let (ptr_ssa, ptr_ty) = self.walk_expr(args[0]);
+
+        // Optional mask (2nd arg)
+        let mask = if args.len() >= 2 {
+            let (mask_ssa, _mask_ty) = self.walk_expr(args[1]);
+            Some(mask_ssa)
+        } else {
+            None
+        };
+
+        // Derive result type from pointer type:
+        //   Tensor(shape, Ptr(elem)) → load returns Tensor(shape, elem)
+        //   Ptr(elem) → load returns elem
+        let result_ty = match &ptr_ty {
+            TritonType::Tensor(shape, inner) => {
+                let elem = inner.unwrap_ptr_elem();
+                TritonType::Tensor(shape.clone(), Box::new(elem))
+            }
+            TritonType::Ptr(inner) => {
+                *inner.clone()
+            }
+            _ => TritonType::F32, // fallback
+        };
+
+        let res = self.builder.build_load(
+            &ptr_ssa,
+            mask.as_deref(),
+            ptr_ty,  // pass actual ptr type for the type annotation
+        );
+        (res, result_ty)
+    }
+
+    fn walk_store(&mut self, call: &syn::ExprCall) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.len() < 2 {
+            return;
+        }
+
+        let (ptr_ssa, ptr_ty) = self.walk_expr(args[0]);
+        let (val_ssa, _val_ty) = self.walk_expr(args[1]);
+
+        // Optional mask (3rd arg)
+        let mask = if args.len() >= 3 {
+            let (mask_ssa, _mask_ty) = self.walk_expr(args[2]);
+            Some(mask_ssa)
+        } else {
+            None
+        };
+
+        self.builder
+            .build_store(&ptr_ssa, &val_ssa, mask.as_deref(), ptr_ty);
+    }
+
+    fn walk_generic_call(
+        &mut self,
+        call: &syn::ExprCall,
+        func_name: &str,
+    ) -> (String, TritonType) {
+        // Walk all call arguments.
+        let mut arg_ids = Vec::new();
+        let mut arg_types = Vec::new();
+
+        for arg in &call.args {
+            let (id, ty) = self.walk_expr(arg);
+            arg_ids.push(id);
+            arg_types.push(ty);
+        }
+
+        let arg_refs: Vec<&str> = arg_ids.iter().map(|s| s.as_str()).collect();
+
+        // For now, assume device functions return F32.
+        // TODO: look up the function signature for the actual return type.
+        let ret_ty = TritonType::F32;
+
+        let res = self.builder.build_call(
+            func_name,
+            &arg_refs,
+            &arg_types,
+            ret_ty.clone(),
+        );
+        (res, ret_ty)
+    }
+
+    // ── Matmul intrinsic call handlers ────────────────────────────────
+
+    /// Handle `triton::arange(start, end)` → `tt.make_range`.
+    fn walk_arange(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+
+        // Try to extract literal start/end values.
+        let start = args.first().and_then(|e| extract_int_literal(e)).unwrap_or(0);
+        let end = args.get(1).and_then(|e| extract_int_literal(e)).unwrap_or(64);
+
+        self.builder.build_make_range(start, end)
+    }
+
+    /// Handle `triton::zeros(M, N)` → `arith.constant dense<0.0> : tensor<MxNxf32>`.
+    fn walk_zeros(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+
+        let mut shape = Vec::new();
+        for arg in &args {
+            if let Some(val) = extract_int_literal(arg) {
+                shape.push(val as usize);
+            } else {
+                shape.push(64); // fallback
+            }
+        }
+        if shape.is_empty() {
+            shape = vec![64, 64];
+        }
+
+        self.builder
+            .build_constant_dense("0.000000e+00", shape, TritonType::F32)
+    }
+
+    /// Handle `triton::dot(a, b, c)` → `tt.dot`.
+    fn walk_dot(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.len() < 3 {
+            return ("/* dot: too few args */".to_string(), TritonType::Void);
+        }
+
+        let (a_id, a_ty) = self.walk_expr(args[0]);
+        let (b_id, b_ty) = self.walk_expr(args[1]);
+        let (c_id, c_ty) = self.walk_expr(args[2]);
+
+        self.builder.build_dot(&a_id, &b_id, &c_id, a_ty, b_ty, c_ty)
+    }
+
+    // ── Method call handling ──────────────────────────────────────────
+
+    /// Handle method calls like `expr.expand_dims(axis)` and `expr.splat()`.
+    fn walk_method_call(&mut self, method: &syn::ExprMethodCall) -> (String, TritonType) {
+        let method_name = method.method.to_string();
+
+        // Walk the receiver expression first.
+        let (src_id, src_ty) = self.walk_expr(&method.receiver);
+
+        match method_name.as_str() {
+            "expand_dims" => {
+                let axis = method
+                    .args
+                    .first()
+                    .and_then(extract_int_literal)
+                    .unwrap_or(0) as usize;
+
+                self.builder.build_expand_dims(&src_id, src_ty, axis)
+            }
+            "splat" => {
+                // splat() broadcasts a scalar to a tensor.
+                // Default shape if not specified, typically inferred from context.
+                // We'll use a 64-element default or extract from args.
+                let shape = if let Some(first_arg) = method.args.first() {
+                    if let Some(val) = extract_int_literal(first_arg) {
+                        vec![val as usize]
+                    } else {
+                        vec![64]
+                    }
+                } else {
+                    vec![64]
+                };
+
+                self.builder.build_splat(&src_id, src_ty, shape)
+            }
+            _ => {
+                // Unknown method — pass through as a comment.
+                (
+                    format!("/* unsupported method: {} */", method_name),
+                    TritonType::Void,
+                )
+            }
+        }
+    }
+
+    // ── Literal handling ─────────────────────────────────────────────
+
+    fn walk_literal(&mut self, lit: &Lit) -> (String, TritonType) {
+        match lit {
+            Lit::Int(int_lit) => {
+                let value = int_lit.base10_digits();
+                let res = self.builder.build_constant(value, TritonType::I32);
+                (res, TritonType::I32)
+            }
+            Lit::Float(float_lit) => {
+                let value = float_lit.base10_digits();
+                let res = self.builder.build_constant(value, TritonType::F32);
+                (res, TritonType::F32)
+            }
+            _ => (
+                "/* unsupported literal */".to_string(),
+                TritonType::Void,
+            ),
+        }
+    }
+
+    // ── For loop handling ────────────────────────────────────────────
+
+    /// Walk a `for k in triton::range(start, end, step) { ... }` loop,
+    /// emitting an `scf.for` with iter_args for any variables mutated
+    /// inside the loop body.
+    fn walk_for_loop(&mut self, for_loop: &syn::ExprForLoop) -> (String, TritonType) {
+        // ── 1. Extract the induction variable name ───────────────────
+        let iv_pat = &for_loop.pat;
+        let iv_name = quote!(#iv_pat).to_string().trim().to_string();
+
+        // ── 2. Parse the iterator: triton::range(start, end, step) ──
+        let (lb_id, ub_id, step_id) = self.extract_range_args(&for_loop.expr);
+
+        // ── 2b. Cast i32 bounds to index (scf.for requires index type) ─
+        let lb_idx = self.builder.build_index_cast(&lb_id, TritonType::I32, TritonType::Index);
+        let ub_idx = self.builder.build_index_cast(&ub_id, TritonType::I32, TritonType::Index);
+        let step_idx = self.builder.build_index_cast(&step_id, TritonType::I32, TritonType::Index);
+
+        // ── 3. Detect mutations inside the loop body ────────────────
+        let mutated_vars = detect_mutations(&for_loop.body);
+
+        // ── 4. Collect iter_args: (block_arg_ssa, init_ssa, type) ────
+        let mut iter_args: Vec<(String, String, TritonType)> = Vec::new();
+        let mut mutated_info: Vec<(String, TritonType)> = Vec::new(); // (rust_name, ty)
+
+        for var_name in &mutated_vars {
+            if let Some(var) = self.builder.symbols.lookup_var(var_name) {
+                let block_arg = self.builder.symbols.next_ssa();
+                iter_args.push((block_arg, var.id.clone(), var.ty.clone()));
+                mutated_info.push((var_name.clone(), var.ty.clone()));
+            }
+        }
+
+        // ── 5. Begin building the loop body region ───────────────────
+        self.builder.begin_region();
+        self.builder.symbols.push_scope();
+
+        // Register the induction variable as index type.
+        let iv_ssa = self.builder.symbols.next_ssa();
+        self.builder
+            .symbols
+            .insert_var(&format!("__iv_{}", iv_name), iv_ssa.clone(), TritonType::Index);
+
+        // Cast the index IV back to i32 for use in the loop body.
+        let iv_i32 = self.builder.build_index_cast(&iv_ssa, TritonType::Index, TritonType::I32);
+        self.builder
+            .symbols
+            .insert_var(&iv_name, iv_i32.clone(), TritonType::I32);
+
+        // Register iter_arg block arguments inside the loop scope.
+        for (i, (block_arg, _init, ty)) in iter_args.iter().enumerate() {
+            let (rust_name, _) = &mutated_info[i];
+            self.builder
+                .symbols
+                .insert_var(rust_name, block_arg.clone(), ty.clone());
+        }
+
+        // ── 6. Walk the loop body ────────────────────────────────────
+        for stmt in &for_loop.body.stmts {
+            self.walk_stmt(stmt);
+        }
+
+        // ── 7. Emit scf.yield with final SSA ids of mutated vars ────
+        let yield_ids: Vec<String> = mutated_info
+            .iter()
+            .map(|(name, _)| {
+                self.builder
+                    .symbols
+                    .lookup_var(name)
+                    .map(|v| v.id)
+                    .unwrap_or_default()
+            })
+            .collect();
+        let yield_types: Vec<TritonType> = mutated_info
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect();
+
+        let yield_refs: Vec<&str> = yield_ids.iter().map(|s| s.as_str()).collect();
+        self.builder.build_scf_yield(&yield_refs, &yield_types);
+
+        // ── 8. End region and scope ──────────────────────────────────
+        self.builder.symbols.pop_scope();
+        let body = self.builder.end_region();
+
+        // ── 9. Build the scf.for operation ───────────────────────────
+        let result_ids = self.builder.build_scf_for(
+            &iv_ssa, &lb_idx, &ub_idx, &step_idx, &iter_args, body,
+        );
+
+        // ── 10. Update parent scope bindings to scf.for results ─────
+        for (i, (rust_name, ty)) in mutated_info.iter().enumerate() {
+            if let Some(res_id) = result_ids.get(i) {
+                self.builder
+                    .symbols
+                    .insert_var(rust_name, res_id.clone(), ty.clone());
+            }
+        }
+
+        // scf.for itself doesn't produce a single "result" in the
+        // expression sense; return the first result id or empty.
+        if let Some(first) = result_ids.first() {
+            let ty = mutated_info
+                .first()
+                .map(|(_, t)| t.clone())
+                .unwrap_or(TritonType::Void);
+            (first.clone(), ty)
+        } else {
+            (String::new(), TritonType::Void)
+        }
+    }
+
+    /// Extract `(lb, ub, step)` SSA ids from a `triton::range(start, end, step)` call.
+    /// Falls back to reasonable defaults if the pattern doesn't match.
+    fn extract_range_args(&mut self, iter_expr: &Expr) -> (String, String, String) {
+        if let Expr::Call(call) = iter_expr {
+            let args: Vec<&Expr> = call.args.iter().collect();
+            match args.len() {
+                3 => {
+                    let (lb, _) = self.walk_expr(args[0]);
+                    let (ub, _) = self.walk_expr(args[1]);
+                    let (step, _) = self.walk_expr(args[2]);
+                    (lb, ub, step)
+                }
+                2 => {
+                    // range(start, end) — default step = 1
+                    let (lb, _) = self.walk_expr(args[0]);
+                    let (ub, _) = self.walk_expr(args[1]);
+                    let step = self.builder.build_constant("1", TritonType::I32);
+                    (lb, ub, step)
+                }
+                _ => {
+                    let c0 = self.builder.build_constant("0", TritonType::I32);
+                    let c1 = self.builder.build_constant("1", TritonType::I32);
+                    (c0.clone(), c1.clone(), c0)
+                }
+            }
+        } else {
+            let c0 = self.builder.build_constant("0", TritonType::I32);
+            let c1 = self.builder.build_constant("1", TritonType::I32);
+            (c0.clone(), c1.clone(), c0)
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// Utility functions
+// ═════════════════════════════════════════════════════════════════════
+
+/// Convert a `syn::Type` to the corresponding [`TritonType`].
+///
+/// Handles the common Rust types used in Triton DSL kernels:
+/// - `&Tensor` / `&mut Tensor` → `Ptr(F32)`
+/// - `usize`, `u32`, `i32` → `I32`
+/// - `f32` → `F32`
+/// - `f16` → `F16`
+/// - `bool` → `I32` (MLIR has no bool; we use i32 / i1)
+pub fn rust_type_to_triton(ty: &syn::Type) -> TritonType {
+    let ty_str = quote!(#ty).to_string();
+
+    if ty_str.contains("Tensor") {
+        TritonType::Ptr(Box::new(TritonType::F32))
+    } else if ty_str.contains("usize") || ty_str.contains("u32") || ty_str.contains("i32") {
+        TritonType::I32
+    } else if ty_str.contains("f32") {
+        TritonType::F32
+    } else if ty_str.contains("f16") {
+        TritonType::F16
+    } else {
+        TritonType::I32 // conservative default
+    }
+}
+
+/// Extracts the last segment of a path expression as a string.
+/// E.g. `triton::program_id` → `"program_id"`, `pid` → `"pid"`.
+fn path_to_string(path: &syn::ExprPath) -> String {
+    path.path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default()
+}
+
+/// Extracts the full qualified path as a string.
+/// E.g. `triton::load` → `"triton::load"`.
+fn path_to_full_string(path: &syn::ExprPath) -> String {
+    path.path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+/// Check whether a `TritonType` is a pointer type.
+fn is_ptr_type(ty: &TritonType) -> bool {
+    matches!(ty, TritonType::Ptr(_))
+}
+
+/// Check whether a `TritonType` is a float type (F32 or F16).
+fn is_float_type(ty: &TritonType) -> bool {
+    matches!(ty, TritonType::F32 | TritonType::F16)
+}
+
+/// Unwrap the element type from a `Ptr(elem)` type.
+/// Returns I32 as a fallback if the type is not a pointer.
+fn unwrap_ptr_elem(ty: &TritonType) -> TritonType {
+    match ty {
+        TritonType::Ptr(inner) => *inner.clone(),
+        _ => TritonType::I32,
+    }
+}
+
+/// Extract a variable name from an expression (for assignment LHS).
+fn expr_to_var_name(expr: &Expr) -> Option<String> {
+    if let Expr::Path(path) = expr {
+        Some(path_to_string(path))
+    } else {
+        None
+    }
+}
+
+/// Try to extract a compile-time integer literal from a syn expression.
+fn extract_int_literal(expr: &Expr) -> Option<i32> {
+    if let Expr::Lit(expr_lit) = expr {
+        if let Lit::Int(int_lit) = &expr_lit.lit {
+            return int_lit.base10_digits().parse().ok();
+        }
+    }
+    None
+}
+
+/// Scan a block for assignment statements (`x = expr;`) and collect
+/// the names of variables being assigned to.
+///
+/// These are the "mutated" variables that need to be carried as
+/// `iter_args` in an `scf.for` loop.
+pub fn detect_mutations(block: &syn::Block) -> Vec<String> {
+    let mut mutated = HashSet::new();
+    for stmt in &block.stmts {
+        collect_assigns_in_stmt(stmt, &mut mutated);
+    }
+    let mut result: Vec<String> = mutated.into_iter().collect();
+    result.sort(); // deterministic ordering
+    result
+}
+
+/// Recursively collect assignment target names from a statement.
+fn collect_assigns_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Expr(expr, _) => collect_assigns_in_expr(expr, out),
+        Stmt::Local(local) => {
+            if let Some(init) = &local.init {
+                collect_assigns_in_expr(&init.expr, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively collect assignment target names from an expression.
+fn collect_assigns_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Assign(assign) => {
+            if let Some(name) = expr_to_var_name(&assign.left) {
+                out.insert(name);
+            }
+            collect_assigns_in_expr(&assign.right, out);
+        }
+        Expr::Binary(bin) => {
+            collect_assigns_in_expr(&bin.left, out);
+            collect_assigns_in_expr(&bin.right, out);
+        }
+        Expr::Call(call) => {
+            for arg in &call.args {
+                collect_assigns_in_expr(arg, out);
+            }
+        }
+        Expr::Block(block) => {
+            for stmt in &block.block.stmts {
+                collect_assigns_in_stmt(stmt, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// Tests
+// ═════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper: parse a `quote!`-d function, walk it, return the MLIR text.
+    fn walk_and_finish(tokens: proc_macro2::TokenStream, is_public: bool) -> String {
+        let func: syn::ItemFn = syn::parse2(tokens).expect("failed to parse test function");
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder);
+            walker.walk_fn(&func, is_public);
+        }
+        builder.finish()
+    }
+
+    // ── Full kernel walk ─────────────────────────────────────────────
+
+    #[test]
+    fn walk_simple_add_kernel() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn add_kernel(a: &Tensor, b: &Tensor, c: &Tensor, N: usize) {
+                    let pid = triton::program_id(0);
+                    let offset = pid * 128;
+                    let mask = offset < N;
+                    let a_ptr = a + offset;
+                    let a_val = triton::load(a_ptr, mask);
+                    let b_ptr = b + offset;
+                    let b_val = triton::load(b_ptr, mask);
+                    let res = a_val + b_val;
+                    let c_ptr = c + offset;
+                    triton::store(c_ptr, res, mask);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- Generated MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("module {"));
+        assert!(mlir.contains("tt.func public @add_kernel"));
+        assert!(mlir.contains("tt.get_program_id x"));
+        assert!(mlir.contains("arith.constant 128"));
+        assert!(mlir.contains("arith.muli"));
+        assert!(mlir.contains("arith.cmpi slt,"));
+        assert!(mlir.contains("tt.addptr"));
+        assert!(mlir.contains("tt.load"));
+        assert!(mlir.contains("arith.addf")); // float add from loaded values
+        assert!(mlir.contains("tt.store"));
+        assert!(mlir.contains("tt.return"));
+    }
+
+    // ── Let bindings ─────────────────────────────────────────────────
+
+    #[test]
+    fn walk_let_bindings() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn(x: i32, y: i32) {
+                let z = x + y;
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder);
+            walker.walk_fn(&func, false);
+        }
+
+        // `z` should be registered in the symbol table.
+        let var = builder.symbols.lookup_var("z");
+        assert!(var.is_some(), "z should be in the symbol table");
+        let var = var.unwrap();
+        assert_eq!(var.ty, TritonType::I32);
+
+        let mlir = builder.finish();
+        assert!(mlir.contains("arith.addi"));
+    }
+
+    // ── Binary type dispatch ─────────────────────────────────────────
+
+    #[test]
+    fn walk_expr_binary_type_dispatch() {
+        // Float addition
+        let float_mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(a: f32, b: f32) {
+                    let c = a + b;
+                }
+            },
+            false,
+        );
+        assert!(
+            float_mlir.contains("arith.addf"),
+            "f32 + f32 should use addf"
+        );
+
+        // Integer addition
+        let int_mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(a: i32, b: i32) {
+                    let c = a + b;
+                }
+            },
+            false,
+        );
+        assert!(
+            int_mlir.contains("arith.addi"),
+            "i32 + i32 should use addi"
+        );
+    }
+
+    // ── program_id call ──────────────────────────────────────────────
+
+    #[test]
+    fn walk_expr_call_program_id() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let pid = triton::program_id(0);
+                }
+            },
+            false,
+        );
+        assert!(
+            mlir.contains("tt.get_program_id x"),
+            "triton::program_id(0) should emit tt.get_program_id x"
+        );
+    }
+
+    // ── Literal emission ─────────────────────────────────────────────
+
+    #[test]
+    fn walk_expr_literal() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let x = 42;
+                    let y = 3.14;
+                }
+            },
+            false,
+        );
+        assert!(mlir.contains("arith.constant 42 : i32"));
+        assert!(mlir.contains("arith.constant 3.14 : f32"));
+    }
+
+    // ── Mutation detection ───────────────────────────────────────────
+
+    #[test]
+    fn detect_mutations_basic() {
+        let block: syn::Block = syn::parse2(quote::quote! {
+            {
+                let x = a + b;
+                acc = acc + x;
+                other = other * 2;
+            }
+        })
+        .unwrap();
+
+        let mutations = detect_mutations(&block);
+        assert!(mutations.contains(&"acc".to_string()));
+        assert!(mutations.contains(&"other".to_string()));
+        assert!(!mutations.contains(&"x".to_string())); // let binding, not assignment
+    }
+
+    // ── For loop walk ────────────────────────────────────────────────
+
+    #[test]
+    fn walk_for_loop_simple() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(N: i32) {
+                    let acc = 0;
+                    for k in triton::range(0, N, 1) {
+                        acc = acc + k;
+                    }
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- For loop MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("scf.for"), "should contain scf.for");
+        assert!(mlir.contains("iter_args"), "should contain iter_args");
+        assert!(mlir.contains("scf.yield"), "should contain scf.yield");
+    }
+
+    #[test]
+    fn walk_for_loop_post_binding() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn(N: i32) {
+                let acc = 0;
+                for k in triton::range(0, N, 1) {
+                    acc = acc + k;
+                }
+                let result = acc + 1;
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder);
+            walker.walk_fn(&func, false);
+        }
+
+        // After the loop, `acc` should point to the scf.for result,
+        // not the initial constant.
+        let var = builder.symbols.lookup_var("acc");
+        assert!(var.is_some(), "acc should still be in scope after loop");
+        let acc = var.unwrap();
+        // The scf.for result id should NOT be the initial `%0` constant.
+        assert_ne!(acc.id, "%0", "acc should be updated to scf.for result");
+
+        let mlir = builder.finish();
+        eprintln!("--- Post-binding MLIR ---\n{}", mlir);
+        // Verify that the post-loop `acc + 1` reference uses the scf.for result.
+        assert!(mlir.contains("arith.addi"));
+    }
+
+    // ── Matmul op tests ──────────────────────────────────────────────
+
+    #[test]
+    fn walk_arange() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let r = triton::arange(0, 64);
+                }
+            },
+            false,
+        );
+        eprintln!("--- arange MLIR ---\n{}", mlir);
+        assert!(mlir.contains("tt.make_range"), "should emit tt.make_range");
+        assert!(mlir.contains("tensor<64xi32>"), "should have 64-element range type");
+    }
+
+    #[test]
+    fn walk_zeros() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let z = triton::zeros(64, 64);
+                }
+            },
+            false,
+        );
+        eprintln!("--- zeros MLIR ---\n{}", mlir);
+        assert!(mlir.contains("arith.constant"), "should emit arith.constant");
+        assert!(mlir.contains("dense<0.000000e+00>"), "should have dense zeros");
+        assert!(mlir.contains("tensor<64x64xf32>"), "should have 64x64 tensor type");
+    }
+
+    #[test]
+    fn walk_expand_dims() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let r = triton::arange(0, 64);
+                    let r_col = r.expand_dims(1);
+                }
+            },
+            false,
+        );
+        eprintln!("--- expand_dims MLIR ---\n{}", mlir);
+        assert!(mlir.contains("tt.expand_dims"), "should emit tt.expand_dims");
+        assert!(mlir.contains("tensor<64x1xi32>"), "should have expanded dims type");
+    }
+
+    #[test]
+    fn walk_dot() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let a = triton::zeros(64, 32);
+                    let b = triton::zeros(32, 64);
+                    let c = triton::zeros(64, 64);
+                    let result = triton::dot(a, b, c);
+                }
+            },
+            false,
+        );
+        eprintln!("--- dot MLIR ---\n{}", mlir);
+        assert!(mlir.contains("tt.dot"), "should emit tt.dot");
+    }
+
+    // ── Full matmul kernel ───────────────────────────────────────────
+
+    #[test]
+    fn walk_matmul_kernel() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn matmul(
+                    a: &Tensor, b: &Tensor, c: &Tensor,
+                    M: i32, N: i32, K: i32
+                ) {
+                    // Block tile indices
+                    let pid_m = triton::program_id(0);
+                    let pid_n = triton::program_id(1);
+
+                    // Offsets for this tile
+                    let offs_m = triton::arange(0, 64);
+                    let offs_n = triton::arange(0, 64);
+                    let offs_k = triton::arange(0, 32);
+
+                    // Row/col pointers: expand_dims for broadcasting
+                    let offs_m_col = offs_m.expand_dims(1);
+                    let offs_n_row = offs_n.expand_dims(0);
+
+                    // Initialize accumulator
+                    let acc = triton::zeros(64, 64);
+
+                    // Main loop over K dimension
+                    for k in triton::range(0, K, 32) {
+                        // Load A and B tiles
+                        let a_ptr = a + offs_m;
+                        let a_tile = triton::load(a_ptr, offs_m);
+                        let b_ptr = b + offs_n;
+                        let b_tile = triton::load(b_ptr, offs_n);
+
+                        // Accumulate
+                        acc = triton::dot(a_tile, b_tile, acc);
+                    }
+
+                    // Store result
+                    let c_ptr = c + offs_m;
+                    triton::store(c_ptr, acc, offs_m);
+                }
+            },
+            true,
+        );
+
+        eprintln!("═══ Generated Matmul MLIR ═══\n{}", mlir);
+
+        // Structural checks
+        assert!(mlir.contains("module {"), "should have module wrapper");
+        assert!(mlir.contains("tt.func public @matmul"), "should have public matmul func");
+
+        // Program IDs
+        assert!(mlir.contains("tt.get_program_id x"), "should have program_id x");
+        assert!(mlir.contains("tt.get_program_id y"), "should have program_id y");
+
+        // Range creation
+        assert!(mlir.contains("tt.make_range"), "should have tt.make_range");
+
+        // Expand dims
+        assert!(mlir.contains("tt.expand_dims"), "should have tt.expand_dims");
+
+        // Zeros / dense constant
+        assert!(mlir.contains("dense<0.000000e+00>"), "should have zeros constant");
+        assert!(mlir.contains("tensor<64x64xf32>"), "should have 64x64 tensor");
+
+        // Loop
+        assert!(mlir.contains("scf.for"), "should have scf.for loop");
+        assert!(mlir.contains("iter_args"), "should have iter_args for acc");
+        assert!(mlir.contains("scf.yield"), "should have scf.yield");
+
+        // Dot product
+        assert!(mlir.contains("tt.dot"), "should have tt.dot");
+
+        // Memory ops
+        assert!(mlir.contains("tt.load"), "should have tt.load");
+        assert!(mlir.contains("tt.store"), "should have tt.store");
+        assert!(mlir.contains("tt.addptr"), "should have tt.addptr");
+
+        // Return
+        assert!(mlir.contains("tt.return"), "should have tt.return");
+    }
+}

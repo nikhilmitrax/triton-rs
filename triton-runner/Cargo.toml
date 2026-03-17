@@ -1,0 +1,17 @@
+[package]
+name = "triton-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "triton-runner"
+path = "src/main.rs"
+
+[dependencies]
+triton-core = { path = "../triton-core" }
+triton-dsl-macro = { path = "../triton-dsl-macro" }
+triton-backend = { path = "../triton-backend" }
+cudarc = { workspace = true }
+anyhow = { workspace = true }

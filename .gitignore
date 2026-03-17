@@ -1,0 +1,37 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Cargo lock is committed for binaries/examples but can be regenerated
+# Cargo.lock
+
+# C++ build artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.d
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Triton build artifacts
+triton-sys/build/
+triton-sys/triton/
+
+# Environment
+.env

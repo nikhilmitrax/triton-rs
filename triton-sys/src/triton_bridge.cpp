@@ -1,0 +1,243 @@
+/// triton_bridge.cpp — Triton MLIR → PTX compilation via cxx bridge
+///
+/// Uses the actual Triton compiler dialects and lowering passes to
+/// compile Triton-dialect MLIR down to PTX assembly.
+
+#include "triton-sys/include/triton_bridge.h"
+
+#include <string>
+#include <mutex>
+#include <stdexcept>
+
+// MLIR core headers
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/OwningOpRef.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
+#include "mlir/Target/LLVMIR/Export.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Index/IR/IndexDialect.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Conversion/Passes.h"
+#include "mlir/Transforms/Passes.h"
+
+// Triton dialect headers
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+
+// Triton conversion passes
+#include "triton/Conversion/TritonToTritonGPU/Passes.h"
+#include "triton/Conversion/TritonGPUToLLVM/Passes.h"
+
+// Triton dialect transformation passes
+#include "triton/Dialect/Triton/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+
+// Triton target (LLVM IR lowering)
+#include "triton/Target/LLVMIR/Passes.h"
+
+// NVIDIA backend passes
+#include "nvidia/include/TritonNVIDIAGPUToLLVM/Passes.h"
+#include "nvidia/include/NVGPUToLLVM/Passes.h"
+
+// LLVM headers for PTX code generation
+#include "llvm/TargetParser/Triple.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Target/TargetMachine.h"
+#include "llvm/Target/TargetOptions.h"
+
+// ─── One-time LLVM initialization ────────────────────────────────────
+static std::once_flag g_llvm_init;
+
+static void init_llvm_targets() {
+    std::call_once(g_llvm_init, []() {
+        LLVMInitializeNVPTXTargetInfo();
+        LLVMInitializeNVPTXTarget();
+        LLVMInitializeNVPTXTargetMC();
+        LLVMInitializeNVPTXAsmPrinter();
+    });
+}
+
+// ─── Configuration ───────────────────────────────────────────────────
+static constexpr int kComputeCapability = 75;  // sm_75 (Turing / RTX 2060)
+static constexpr int kPtxVersion = 80;         // PTX 8.0
+static constexpr int kNumWarps = 4;
+static constexpr int kThreadsPerWarp = 32;
+static constexpr int kNumCTAs = 1;
+static constexpr int kNumStages = 3;
+
+// ─── Main compilation entry point ────────────────────────────────────
+
+rust::String compile_mlir_to_ptx(rust::Str mlir_text) {
+    init_llvm_targets();
+
+    // 1. Set up MLIR context with all required dialects
+    mlir::MLIRContext context;
+    context.allowUnregisteredDialects();
+
+    // Register standard MLIR dialects
+    context.loadDialect<
+        mlir::LLVM::LLVMDialect,
+        mlir::NVVM::NVVMDialect,
+        mlir::func::FuncDialect,
+        mlir::arith::ArithDialect,
+        mlir::math::MathDialect,
+        mlir::scf::SCFDialect,
+        mlir::index::IndexDialect,
+        mlir::cf::ControlFlowDialect,
+        mlir::gpu::GPUDialect
+    >();
+
+    // Register Triton dialects
+    context.loadDialect<
+        mlir::triton::TritonDialect,
+        mlir::triton::gpu::TritonGPUDialect,
+        mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect
+    >();
+
+    // Register translation interfaces for LLVM IR export
+    mlir::registerBuiltinDialectTranslation(context);
+    mlir::registerLLVMDialectTranslation(context);
+    mlir::registerNVVMDialectTranslation(context);
+
+    // 2. Parse the MLIR text
+    auto source_str = llvm::StringRef(mlir_text.data(), mlir_text.size());
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(source_str, &context);
+    if (!module) {
+        throw std::runtime_error("Failed to parse MLIR module");
+    }
+
+    // 3. Run the Triton lowering pipeline
+    //
+    // This follows the Triton compiler's pass ordering:
+    //   a) Triton IR → TritonGPU IR (assign tensor layouts)
+    //   b) TritonGPU optimizations
+    //   c) TritonGPU IR → LLVM dialect (via NVIDIA backend)
+    //   d) Final LLVM dialect cleanup
+
+    mlir::PassManager pm(&context);
+    pm.enableVerifier(true);
+
+    // ── Phase 1: Triton → TritonGPU ──────────────────────────────────
+    // Assigns blocked/sliced layouts to tensor operations
+    std::string target = "cuda:" + std::to_string(kComputeCapability);
+    mlir::triton::ConvertTritonToTritonGPUOptions ttgOptions;
+    ttgOptions.target = target;
+    ttgOptions.numWarps = kNumWarps;
+    ttgOptions.threadsPerWarp = kThreadsPerWarp;
+    ttgOptions.numCTAs = kNumCTAs;
+    pm.addPass(mlir::triton::createConvertTritonToTritonGPU(ttgOptions));
+
+    // ── Phase 2: TritonGPU → LLVM dialect (NVIDIA backend) ──────────
+    // Following the exact pass ordering from
+    // third_party/nvidia/backend/compiler.py make_llir()
+
+    // SCF to control flow first
+    pm.addPass(mlir::createSCFToControlFlowPass());
+
+    // Allocate shared memory (NVIDIA-specific pass)
+    pm.addPass(mlir::triton::createAllocateSharedMemoryNvPass(
+        kComputeCapability, kPtxVersion));
+
+    // Allocate global scratch memory
+    pm.addPass(mlir::triton::gpu::createTritonGPUGlobalScratchAllocationPass());
+
+    // Main TritonGPU → LLVM conversion (NVIDIA backend)
+    pm.addPass(mlir::triton::createConvertTritonGPUToLLVMPass(
+        kComputeCapability, kPtxVersion));
+
+    // Canonicalize the generated LLVM IR (operates on LLVMFuncOp)
+    pm.addNestedPass<mlir::LLVM::LLVMFuncOp>(
+        mlir::triton::gpu::createCanonicalizeLLVMIR());
+
+    // Warp specialize → LLVM
+    pm.addPass(mlir::triton::createConvertWarpSpecializeToLLVM());
+
+    // NVGPU → LLVM
+    pm.addPass(mlir::triton::createConvertNVGPUToLLVM());
+
+    // Canonicalizer + CSE
+    pm.addPass(mlir::createCanonicalizerPass());
+    pm.addPass(mlir::createCSEPass());
+
+    // NVVM → LLVM
+    pm.addPass(mlir::createConvertNVVMToLLVMPass());
+
+    // Clean up unrealized conversion casts
+    pm.addPass(mlir::createReconcileUnrealizedCastsPass());
+
+    if (mlir::failed(pm.run(*module))) {
+        // Dump the module for debugging
+        std::string mod_str;
+        llvm::raw_string_ostream os(mod_str);
+        module->print(os);
+        throw std::runtime_error(
+            "Triton MLIR pass pipeline failed. Module state:\n" + mod_str);
+    }
+
+    // 4. Translate MLIR (LLVM dialect) → LLVM IR
+    llvm::LLVMContext llvm_ctx;
+    auto llvm_module = mlir::translateModuleToLLVMIR(*module, llvm_ctx);
+    if (!llvm_module) {
+        throw std::runtime_error("Failed to translate MLIR to LLVM IR");
+    }
+
+    // 5. Compile LLVM IR → PTX via NVPTX backend
+    llvm::Triple target_triple("nvptx64-nvidia-cuda");
+    llvm_module->setTargetTriple(target_triple);
+
+    std::string error_str;
+    auto* llvm_target = llvm::TargetRegistry::lookupTarget(
+        target_triple, error_str);
+    if (!llvm_target) {
+        throw std::runtime_error("NVPTX target not found: " + error_str);
+    }
+
+    std::string cpu = "sm_" + std::to_string(kComputeCapability);
+    std::string features = "+ptx" + std::to_string(kPtxVersion);
+
+    llvm::TargetOptions options;
+    auto target_machine = std::unique_ptr<llvm::TargetMachine>(
+        llvm_target->createTargetMachine(
+            target_triple,
+            cpu,
+            features,
+            options,
+            llvm::Reloc::PIC_
+        )
+    );
+
+    llvm_module->setDataLayout(target_machine->createDataLayout());
+
+    llvm::SmallString<0> ptx_buf;
+    llvm::raw_svector_ostream ptx_stream(ptx_buf);
+    llvm::legacy::PassManager codegen_pm;
+    if (target_machine->addPassesToEmitFile(
+            codegen_pm, ptx_stream, nullptr,
+            llvm::CodeGenFileType::AssemblyFile)) {
+        throw std::runtime_error(
+            "Failed to set up PTX code generation pipeline");
+    }
+    codegen_pm.run(*llvm_module);
+
+    // 6. Return the PTX string
+    return rust::String(ptx_buf.data(), ptx_buf.size());
+}

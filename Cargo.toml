@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "triton-core",
+    "triton-dsl-macro",
+    "triton-backend",
+    "triton-sys",
+    "triton-runner",
+    "examples",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Proc-macro utilities
+syn = { version = "2", features = ["full", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
+
+# FFI
+libc = "0.2"
+cxx = "1.0"
+
+# CUDA
+cudarc = { version = "0.16", features = ["driver", "cuda-12090"] }
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
