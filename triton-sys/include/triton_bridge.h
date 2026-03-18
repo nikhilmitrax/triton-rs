@@ -2,18 +2,23 @@
 #define TRITON_BRIDGE_H
 
 // cxx-compatible C++ bridge header for Triton MLIR → PTX compilation.
-// This header is included by the cxx-generated code.
+//
+// NOTE: The CompilationResult struct is defined by the cxx code generator
+// (from the Rust #[cxx::bridge] in triton-sys/src/lib.rs).
+// We only forward-declare it here so the function signature compiles.
 
 #include "rust/cxx.h"
+#include <cstdint>
+
+struct CompilationResult;
 
 /// Compile Triton-dialect MLIR text to PTX assembly.
 ///
-/// Runs the full Triton compiler pipeline:
-///   Triton IR → TritonGPU IR → LLVM dialect → LLVM IR → PTX
-///
-/// @param mlir_text  MLIR module text containing Triton dialect ops.
-/// @return           PTX assembly string.
-/// @throws           std::runtime_error on compilation failure.
-rust::String compile_mlir_to_ptx(rust::Str mlir_text);
+/// @param mlir_text   MLIR module text containing Triton dialect ops.
+/// @param num_warps   Number of warps per block.
+/// @param num_stages  Number of software-pipelining stages.
+/// @return            CompilationResult with PTX, shared memory size, and kernel name.
+/// @throws            std::runtime_error on compilation failure.
+CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages);
 
 #endif // TRITON_BRIDGE_H

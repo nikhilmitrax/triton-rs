@@ -1,12 +1,25 @@
 //! # triton-sys
 //!
 //! Low-level FFI bindings to the Triton compiler via the `cxx` crate.
-//! Provides `compile_mlir_to_ptx()` which takes Triton-dialect MLIR text
-//! and returns compiled PTX assembly by running the full Triton lowering
-//! pipeline (Triton → TritonGPU → LLVM → PTX).
+//! Provides `compile_triton_mlir()` which takes Triton-dialect MLIR text
+//! and returns a [`CompilationResult`] containing PTX assembly, shared
+//! memory requirements, and the kernel name.
 
 #[cxx::bridge]
 mod ffi {
+    /// Result of compiling Triton-dialect MLIR to PTX assembly.
+    ///
+    /// Returned by `compile_triton_mlir` after the full Triton lowering
+    /// pipeline completes successfully.
+    struct CompilationResult {
+        /// Generated PTX assembly string.
+        ptx: String,
+        /// Required shared memory in bytes (from the `ttg.shared` module attribute).
+        shared_mem_bytes: u32,
+        /// Name of the kernel entry-point function.
+        kernel_name: String,
+    }
+
     unsafe extern "C++" {
         include!("triton-sys/include/triton_bridge.h");
 
@@ -19,16 +32,28 @@ mod ffi {
         /// 4. LLVM dialect → LLVM IR translation
         /// 5. LLVM NVPTX backend → PTX assembly
         ///
-        /// Returns the PTX string on success, or an error via cxx::Exception.
-        fn compile_mlir_to_ptx(mlir_text: &str) -> Result<String>;
+        /// Returns a CompilationResult on success, or an error via cxx::Exception.
+        fn compile_triton_mlir(
+            mlir_text: &str,
+            num_warps: i32,
+            num_stages: i32,
+        ) -> Result<CompilationResult>;
     }
 }
+
+// Re-export the shared struct so downstream crates can use it.
+pub use ffi::CompilationResult;
 
 /// Compile Triton-dialect MLIR to PTX assembly.
 ///
 /// This is the main entry point for the Triton compilation pipeline.
 /// Accepts MLIR text containing Triton dialect ops (tt.func, tt.load,
-/// tt.store, etc.) and produces PTX assembly for NVIDIA GPUs.
-pub fn compile_mlir_to_ptx(mlir: &str) -> Result<String, cxx::Exception> {
-    ffi::compile_mlir_to_ptx(mlir)
+/// tt.store, etc.) and produces a [`CompilationResult`] with the PTX
+/// assembly, shared memory requirements, and kernel name.
+pub fn compile_triton_mlir(
+    mlir: &str,
+    num_warps: i32,
+    num_stages: i32,
+) -> Result<CompilationResult, cxx::Exception> {
+    ffi::compile_triton_mlir(mlir, num_warps, num_stages)
 }

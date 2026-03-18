@@ -7,6 +7,18 @@ edition.workspace = true
 name = "matmul"
 path = "src/main.rs"
 
+[[bin]]
+name = "vector_add"
+path = "src/vector_add.rs"
+
+[[bin]]
+name = "matmul_bias"
+path = "src/matmul_bias.rs"
+
+[[bin]]
+name = "polynomial"
+path = "src/polynomial.rs"
+
 [dependencies]
 triton-core = { path = "../triton-core" }
 triton-dsl-macro = { path = "../triton-dsl-macro" }

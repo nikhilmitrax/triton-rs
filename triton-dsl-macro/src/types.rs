@@ -27,6 +27,8 @@ pub enum TritonType {
     /// Unsigned 32-bit integer — MLIR represents this as `i32` (signedness
     /// is encoded in the operations, not the type).
     U32,
+    /// 1-bit integer / boolean (`i1`). Result type of comparison operations.
+    I1,
     /// Unit / void type — used for functions with no return value.
     Void,
     /// MLIR `index` type — used for loop bounds and induction variables.
@@ -45,6 +47,7 @@ impl fmt::Display for TritonType {
             TritonType::F16 => write!(f, "f16"),
             TritonType::I32 => write!(f, "i32"),
             TritonType::U32 => write!(f, "i32"), // MLIR has no unsigned integer types
+            TritonType::I1 => write!(f, "i1"),
             TritonType::Void => write!(f, "()"),
             TritonType::Index => write!(f, "index"),
             TritonType::Ptr(inner) => write!(f, "!tt.ptr<{}>", inner),
@@ -83,6 +86,21 @@ impl TritonType {
             TritonType::F32 | TritonType::F16 => true,
             TritonType::Tensor(_, elem) => elem.is_float_elem(),
             _ => false,
+        }
+    }
+
+    /// Convert this type to its boolean-result counterpart.
+    ///
+    /// Used for comparison operations where the result has the same
+    /// shape but `i1` element type:
+    /// - Scalar → `I1`
+    /// - `Tensor(shape, _)` → `Tensor(shape, I1)`
+    pub fn to_i1_result(&self) -> TritonType {
+        match self {
+            TritonType::Tensor(shape, _) => {
+                TritonType::Tensor(shape.clone(), Box::new(TritonType::I1))
+            }
+            _ => TritonType::I1,
         }
     }
 
@@ -313,6 +331,7 @@ mod tests {
         assert_eq!(TritonType::F16.to_string(), "f16");
         assert_eq!(TritonType::I32.to_string(), "i32");
         assert_eq!(TritonType::U32.to_string(), "i32"); // unsigned → i32 in MLIR
+        assert_eq!(TritonType::I1.to_string(), "i1");
         assert_eq!(TritonType::Void.to_string(), "()");
     }
 
@@ -485,5 +504,39 @@ mod tests {
 
         st.pop_scope();
         assert_eq!(st.depth(), 1);
+    }
+
+    // ── I1 / boolean type ────────────────────────────────────────────
+
+    #[test]
+    fn display_i1_type() {
+        assert_eq!(TritonType::I1.to_string(), "i1");
+    }
+
+    #[test]
+    fn display_tensor_of_i1() {
+        let t = TritonType::Tensor(vec![64], Box::new(TritonType::I1));
+        assert_eq!(t.to_string(), "tensor<64xi1>");
+    }
+
+    #[test]
+    fn display_tensor_2d_of_i1() {
+        let t = TritonType::Tensor(vec![64, 128], Box::new(TritonType::I1));
+        assert_eq!(t.to_string(), "tensor<64x128xi1>");
+    }
+
+    #[test]
+    fn to_i1_result_scalar() {
+        assert_eq!(TritonType::I32.to_i1_result(), TritonType::I1);
+        assert_eq!(TritonType::F32.to_i1_result(), TritonType::I1);
+    }
+
+    #[test]
+    fn to_i1_result_tensor() {
+        let t = TritonType::Tensor(vec![64], Box::new(TritonType::I32));
+        assert_eq!(
+            t.to_i1_result(),
+            TritonType::Tensor(vec![64], Box::new(TritonType::I1))
+        );
     }
 }

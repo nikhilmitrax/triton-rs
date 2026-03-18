@@ -436,18 +436,32 @@ impl IRBuilder {
         self.build_binary_op("arith.subi", lhs, rhs, ty)
     }
 
-    /// `%res = arith.cmpi <pred>, %lhs, %rhs : <ty>`
-    pub fn build_cmpi(&mut self, predicate: &str, lhs: &str, rhs: &str, ty: TritonType) -> String {
+    /// `%res = arith.cmpi <pred>, %lhs, %rhs : <operand_ty>`
+    ///
+    /// The result SSA variable is registered with the boolean result type:
+    /// - Scalar operand → `I1`
+    /// - `Tensor(shape, _)` operand → `Tensor(shape, I1)`
+    ///
+    /// Returns `(result_ssa_id, result_type)` so the caller can propagate
+    /// the correct type.
+    pub fn build_cmpi(
+        &mut self,
+        predicate: &str,
+        lhs: &str,
+        rhs: &str,
+        operand_ty: TritonType,
+    ) -> (String, TritonType) {
+        let result_ty = operand_ty.to_i1_result();
         let res = self.symbols.next_ssa();
         let op = MlirOperation {
             result_ids: vec![res.clone()],
             op_name: "arith.cmpi".to_string(),
             operands: vec![lhs.to_string(), rhs.to_string()],
-            result_types: vec![ty],
+            result_types: vec![operand_ty],
             attributes: predicate.to_string(),
         };
         self.push_op(op);
-        res
+        (res, result_ty)
     }
 
     /// `%res = arith.constant <value> : <ty>`
@@ -944,6 +958,37 @@ mod tests {
     }
 
     #[test]
+    fn builder_cmpi_produces_i1_scalar() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+        let a = b.build_constant("1", TritonType::I32);
+        let c = b.build_constant("2", TritonType::I32);
+        let (res_id, res_ty) = b.build_cmpi("slt", &a, &c, TritonType::I32);
+        b.end_function(None);
+
+        assert_eq!(res_ty, TritonType::I1);
+        let mlir = b.finish();
+        // The MLIR type annotation should be the *operand* type (i32),
+        // but the result SSA has I1 type semantically.
+        assert!(mlir.contains(&format!("{} = arith.cmpi slt, {} , {} : i32", res_id, a, c))
+            || mlir.contains("arith.cmpi slt,"));
+    }
+
+    #[test]
+    fn builder_cmpi_produces_tensor_i1() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+        let tensor_ty = TritonType::Tensor(vec![64], Box::new(TritonType::I32));
+        let (_, res_ty) = b.build_cmpi("slt", "%0", "%1", tensor_ty);
+        b.end_function(None);
+
+        assert_eq!(
+            res_ty,
+            TritonType::Tensor(vec![64], Box::new(TritonType::I1))
+        );
+    }
+
+    #[test]
     fn display_void_op_no_results() {
         let op = MlirOperation {
             result_ids: vec![],
@@ -1078,7 +1123,7 @@ mod tests {
         let pid = b.build_get_program_id("x");
         let c128 = b.build_constant("128", TritonType::I32);
         let offset = b.build_muli(&pid, &c128, TritonType::I32);
-        let mask = b.build_cmpi("slt", &offset, "%arg3", TritonType::I32);
+        let (mask, _mask_ty) = b.build_cmpi("slt", &offset, "%arg3", TritonType::I32);
         let a_ptr = b.build_addptr("%arg0", &offset, TritonType::Ptr(Box::new(TritonType::F32)), TritonType::I32);
         let a_val = b.build_load(&a_ptr, Some(&mask), TritonType::Ptr(Box::new(TritonType::F32)));
         let b_ptr = b.build_addptr("%arg1", &offset, TritonType::Ptr(Box::new(TritonType::F32)), TritonType::I32);

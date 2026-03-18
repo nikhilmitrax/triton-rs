@@ -53,13 +53,15 @@ fn main() -> anyhow::Result<()> {
 
     // ── Step 2: Compile MLIR → PTX via Triton compiler ───────────────
     println!("⏳ Compiling MLIR to PTX...");
-    let ptx_string = triton_backend::compile_mlir_to_ptx(MLIR)
+    let result = triton_backend::compile_triton_mlir(MLIR, 4, 3)
         .map_err(|e| anyhow::anyhow!("Triton compilation failed: {}", e))?;
-    println!("✓ PTX generated ({} bytes)", ptx_string.len());
+    println!("✓ PTX generated ({} bytes)", result.ptx.len());
+    println!("  Kernel name: '{}'", result.kernel_name);
+    println!("  Shared memory: {} bytes", result.shared_mem_bytes);
     println!();
 
     // Print first few lines of PTX
-    for line in ptx_string.lines().take(10) {
+    for line in result.ptx.lines().take(10) {
         println!("  {}", line);
     }
     println!("  ...");
@@ -73,10 +75,10 @@ fn main() -> anyhow::Result<()> {
 
     // ── Step 4: Load PTX module and get kernel function ──────────────
     println!("⏳ Loading PTX module...");
-    let ptx = Ptx::from_src(ptx_string);
+    let ptx = Ptx::from_src(result.ptx);
     let module = ctx.load_module(ptx)?;
-    let kernel = module.load_function("add_vectors")?;
-    println!("✓ Kernel 'add_vectors' loaded");
+    let kernel = module.load_function(&result.kernel_name)?;
+    println!("✓ Kernel '{}' loaded", result.kernel_name);
 
     // ── Step 5: Prepare host data ────────────────────────────────────
     let a_host: Vec<f32> = (0..ARRAY_SIZE).map(|i| i as f32).collect();
@@ -94,7 +96,7 @@ fn main() -> anyhow::Result<()> {
     let config = LaunchConfig {
         grid_dim: (grid_size, 1, 1),
         block_dim: (BLOCK_SIZE, 1, 1),  // Triton requires 128 threads per block
-        shared_mem_bytes: 0,
+        shared_mem_bytes: result.shared_mem_bytes,
     };
 
     println!(

@@ -10,15 +10,23 @@
 #   chmod +x build_triton.sh && ./build_triton.sh
 #
 # Output:
-#   Triton C++ libraries + headers installed to ~/triton-install
-#   Export TRITON_INSTALL_DIR=~/triton-install
+#   Triton source cloned into  <project-root>/triton-src
+#   Triton installed into      <project-root>/triton-install
 
 set -euo pipefail
 
+# Resolve project root (directory containing this script)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 LLVM_INSTALL="${LLVM_BUILD_DIR:-$HOME/llvm-triton}"
-TRITON_INSTALL="${TRITON_INSTALL_DIR:-$HOME/triton-install}"
-TRITON_SRC="${TRITON_SRC_DIR:-$HOME/triton-src}"
+TRITON_INSTALL="${TRITON_INSTALL_DIR:-${SCRIPT_DIR}/triton-install}"
+TRITON_SRC="${TRITON_SRC_DIR:-${SCRIPT_DIR}/triton-src}"
 NPROC="${NPROC:-$(nproc)}"
+
+# Expand tilde in paths (env vars from fish shell may contain literal ~)
+LLVM_INSTALL="${LLVM_INSTALL/#\~/$HOME}"
+TRITON_INSTALL="${TRITON_INSTALL/#\~/$HOME}"
+TRITON_SRC="${TRITON_SRC/#\~/$HOME}"
 
 info()  { echo -e "\033[1;34m[INFO]\033[0m  $*"; }
 error() { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; exit 1; }
@@ -90,9 +98,10 @@ cmake --install build
 # ─── 5. Summary ──────────────────────────────────────────────────────
 info "Triton built and installed successfully!"
 echo ""
-echo "Add the following to your shell profile:"
+echo "Triton source:  ${TRITON_SRC}"
+echo "Triton install: ${TRITON_INSTALL}"
 echo ""
-echo "  export TRITON_INSTALL_DIR=\"${TRITON_INSTALL}\""
+echo "No environment variables needed — build.rs auto-detects these paths."
 echo ""
 
 # List what was installed

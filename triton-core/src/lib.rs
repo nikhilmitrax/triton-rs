@@ -4,108 +4,159 @@
 //! These allow user-written kernel functions to type-check in Rust
 //! while the `#[triton_kernel]` proc-macro inspects the AST.
 
+use std::marker::PhantomData;
 use std::ops::{Add, Mul, Sub};
+
+// ── Placeholder f16 type ─────────────────────────────────────────────
+
+/// Placeholder half-precision float.
+///
+/// Exists only so that `Tensor<f16>` can appear in kernel signatures.
+/// The proc-macro reads the generic parameter from the AST; this type
+/// is never actually instantiated at runtime.
+#[derive(Debug, Clone, Copy)]
+pub struct f16;
 
 // ── Tensor placeholder ───────────────────────────────────────────────
 
-/// A placeholder tensor type.
+/// A placeholder tensor type, generic over its element type.
+///
+/// The default type parameter `T = f32` ensures backward compatibility
+/// with existing code using bare `&Tensor`.
 ///
 /// In the real implementation this would carry device pointer metadata,
 /// dtype, shape, etc. For now it exists only to make user-written
 /// kernel signatures compile.
 #[derive(Debug, Clone, Copy)]
-pub struct Tensor;
+pub struct Tensor<T = f32>(PhantomData<T>);
 
-impl Tensor {
+impl<T> Tensor<T> {
     /// Dummy expand_dims — inserts a size-1 dimension at the given axis.
-    pub fn expand_dims(&self, _axis: i32) -> Tensor {
-        Tensor
+    pub fn expand_dims(&self, _axis: i32) -> Tensor<T> {
+        Tensor(PhantomData)
     }
 
     /// Dummy splat — broadcasts to a tensor of the given size.
-    pub fn splat(&self, _size: i32) -> Tensor {
-        Tensor
+    pub fn splat(&self, _size: i32) -> Tensor<T> {
+        Tensor(PhantomData)
     }
 }
 
 // ── Tensor arithmetic ────────────────────────────────────────────────
 
-// &Tensor + i32 → Tensor  (pointer offset by int)
-impl Add<i32> for &Tensor {
-    type Output = Tensor;
-    fn add(self, _rhs: i32) -> Tensor { Tensor }
+// &Tensor<T> + i32 → Tensor<T>  (pointer offset by int)
+impl<T> Add<i32> for &Tensor<T> {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// &Tensor + Tensor → Tensor  (pointer offset by tensor of offsets)
-impl Add<Tensor> for &Tensor {
-    type Output = Tensor;
-    fn add(self, _rhs: Tensor) -> Tensor { Tensor }
+// &Tensor<T> + Tensor<U> → Tensor<T>  (pointer offset by tensor of offsets / element-wise)
+impl<T, U> Add<Tensor<U>> for &Tensor<T> {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: Tensor<U>) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// &Tensor + usize → usize  (legacy compat)
-impl Add<usize> for &Tensor {
+// &Tensor<T> + usize → usize  (legacy compat)
+impl<T> Add<usize> for &Tensor<T> {
     type Output = usize;
     fn add(self, rhs: usize) -> usize { rhs }
 }
 
-// &mut Tensor + i32 → Tensor
-impl Add<i32> for &mut Tensor {
-    type Output = Tensor;
-    fn add(self, _rhs: i32) -> Tensor { Tensor }
+// &mut Tensor<T> + i32 → Tensor<T>
+impl<T> Add<i32> for &mut Tensor<T> {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// &mut Tensor + Tensor → Tensor
-impl Add<Tensor> for &mut Tensor {
-    type Output = Tensor;
-    fn add(self, _rhs: Tensor) -> Tensor { Tensor }
+// &mut Tensor<T> + Tensor<U> → Tensor<T>
+impl<T, U> Add<Tensor<U>> for &mut Tensor<T> {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: Tensor<U>) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// &mut Tensor + usize → usize  (legacy compat)
-impl Add<usize> for &mut Tensor {
+// &mut Tensor<T> + usize → usize  (legacy compat)
+impl<T> Add<usize> for &mut Tensor<T> {
     type Output = usize;
     fn add(self, rhs: usize) -> usize { rhs }
 }
 
-// Tensor + Tensor → Tensor  (element-wise)
-impl Add for Tensor {
-    type Output = Tensor;
-    fn add(self, _rhs: Tensor) -> Tensor { Tensor }
+// Tensor<T> + Tensor<U> → Tensor<T>  (element-wise / cross-type)
+impl<T, U> Add<Tensor<U>> for Tensor<T> {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: Tensor<U>) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// Tensor + i32 → Tensor
-impl Add<i32> for Tensor {
-    type Output = Tensor;
-    fn add(self, _rhs: i32) -> Tensor { Tensor }
+// Tensor<T> + i32 → Tensor<T>
+impl<T> Add<i32> for Tensor<T> {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// i32 + Tensor → Tensor
-impl Add<Tensor> for i32 {
-    type Output = Tensor;
-    fn add(self, _rhs: Tensor) -> Tensor { Tensor }
+// i32 + Tensor<T> → Tensor<T>
+impl<T> Add<Tensor<T>> for i32 {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// Tensor * i32 → Tensor
-impl Mul<i32> for Tensor {
-    type Output = Tensor;
-    fn mul(self, _rhs: i32) -> Tensor { Tensor }
+// Tensor<T> + f32 → Tensor<T>
+impl<T> Add<f32> for Tensor<T> {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: f32) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// i32 * Tensor → Tensor
-impl Mul<Tensor> for i32 {
-    type Output = Tensor;
-    fn mul(self, _rhs: Tensor) -> Tensor { Tensor }
+// f32 + Tensor<T> → Tensor<T>
+impl<T> Add<Tensor<T>> for f32 {
+    type Output = Tensor<T>;
+    fn add(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// Tensor * Tensor → Tensor
-impl Mul for Tensor {
-    type Output = Tensor;
-    fn mul(self, _rhs: Tensor) -> Tensor { Tensor }
+// Tensor<T> * i32 → Tensor<T>
+impl<T> Mul<i32> for Tensor<T> {
+    type Output = Tensor<T>;
+    fn mul(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
 }
 
-// Tensor - Tensor → Tensor
-impl Sub for Tensor {
-    type Output = Tensor;
-    fn sub(self, _rhs: Tensor) -> Tensor { Tensor }
+// i32 * Tensor<T> → Tensor<T>
+impl<T> Mul<Tensor<T>> for i32 {
+    type Output = Tensor<T>;
+    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> * f32 → Tensor<T>
+impl<T> Mul<f32> for Tensor<T> {
+    type Output = Tensor<T>;
+    fn mul(self, _rhs: f32) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// f32 * Tensor<T> → Tensor<T>
+impl<T> Mul<Tensor<T>> for f32 {
+    type Output = Tensor<T>;
+    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> * Tensor<T> → Tensor<T>
+impl<T> Mul for Tensor<T> {
+    type Output = Tensor<T>;
+    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> - Tensor<T> → Tensor<T>
+impl<T> Sub for Tensor<T> {
+    type Output = Tensor<T>;
+    fn sub(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// ── Comparison ops (for mask generation) ─────────────────────────────
+
+// Tensor<T> < i32  (and other comparisons)
+impl<T> PartialEq<i32> for Tensor<T> {
+    fn eq(&self, _other: &i32) -> bool { false }
+}
+
+impl<T> PartialOrd<i32> for Tensor<T> {
+    fn partial_cmp(&self, _other: &i32) -> Option<std::cmp::Ordering> {
+        Some(std::cmp::Ordering::Less)
+    }
 }
 
 // ── triton:: dummy functions ─────────────────────────────────────────
@@ -115,7 +166,7 @@ impl Sub for Tensor {
 /// These mirror the `triton::` namespace used in user kernel code.
 /// They do nothing at runtime — the proc-macro reads them from the AST.
 pub mod triton {
-    use super::Tensor;
+    use super::{PhantomData, Tensor};
 
     /// Returns a dummy program ID for the given axis.
     pub fn program_id(_axis: i32) -> i32 {
@@ -123,34 +174,40 @@ pub mod triton {
     }
 
     /// Dummy load with mask.
-    pub fn load_masked(_ptr: Tensor, _mask: Tensor) -> Tensor {
-        Tensor
+    /// The mask is `bool` because `Tensor<T> < i32` returns `bool`
+    /// via `PartialOrd`. The proc-macro handles actual i1 tensor
+    /// semantics at the MLIR level.
+    pub fn load_masked<T>(_ptr: Tensor<T>, _mask: bool) -> Tensor<T> {
+        Tensor(PhantomData)
     }
 
     /// Dummy load (no mask).
-    pub fn load(_ptr: Tensor) -> Tensor {
-        Tensor
+    pub fn load<T>(_ptr: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
     }
 
     /// Dummy store with mask.
-    pub fn store_masked(_ptr: Tensor, _val: Tensor, _mask: Tensor) {}
+    /// The mask is `bool` because `Tensor<T> < i32` returns `bool`.
+    pub fn store_masked<T>(_ptr: Tensor<T>, _val: Tensor<T>, _mask: bool) {}
 
     /// Dummy store (no mask).
-    pub fn store(_ptr: Tensor, _val: Tensor) {}
+    pub fn store<T>(_ptr: Tensor<T>, _val: Tensor<T>) {}
 
     /// Dummy arange: creates a range [start, end).
-    pub fn arange(_start: i32, _end: i32) -> Tensor {
-        Tensor
+    pub fn arange(_start: i32, _end: i32) -> Tensor<i32> {
+        Tensor(PhantomData)
     }
 
     /// Dummy zeros: creates a zero-filled tensor of the given shape.
-    pub fn zeros(_m: i32, _n: i32) -> Tensor {
-        Tensor
+    ///
+    /// The type parameter controls the element type. Defaults to f32.
+    pub fn zeros<T>(_m: i32, _n: i32) -> Tensor<T> {
+        Tensor(PhantomData)
     }
 
     /// Dummy dot: matrix multiply a × b, accumulating into c.
-    pub fn dot(_a: Tensor, _b: Tensor, _c: Tensor) -> Tensor {
-        Tensor
+    pub fn dot<T>(_a: Tensor<T>, _b: Tensor<T>, _c: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
     }
 
     /// Dummy range iterator for `for k in triton::range(start, end, step)`.
@@ -158,4 +215,3 @@ pub mod triton {
         0..0
     }
 }
-

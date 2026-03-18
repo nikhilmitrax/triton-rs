@@ -17,6 +17,8 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, ItemFn};
 
+use std::collections::HashMap;
+
 use ast_walker::AstWalker;
 use ir_builder::IRBuilder;
 use mlir_gen::MlirGenerator;
@@ -165,14 +167,17 @@ pub fn triton_module(input: TokenStream) -> TokenStream {
     // ── Walk the module AST and generate MLIR ───────────────────────
     let mut builder = IRBuilder::new();
     {
-        let mut walker = AstWalker::new(&mut builder);
+        let empty_constants = HashMap::new();
+        let kernel_constants = module.kernel.meta.params.clone();
+        let mut walker = AstWalker::new(&mut builder, empty_constants.clone());
 
-        // Walk device (helper) functions as private.
+        // Walk device (helper) functions as private (no constants).
         for f in &module.device_fns {
             walker.walk_fn(f, false);
         }
 
-        // Walk the kernel entry point as public.
+        // Walk the kernel entry point as public (with constants).
+        walker.constants = kernel_constants;
         walker.walk_fn(&module.kernel.func, true);
     }
 
@@ -182,9 +187,55 @@ pub fn triton_module(input: TokenStream) -> TokenStream {
     eprintln!("{}", mlir_text);
     eprintln!("════════════════════════════════════════════════════\n");
 
-    // ── Emit all functions back unchanged + MLIR constant ────────────
+    // ── Emit all functions back + MLIR constant ────────────────────────
+    //
+    // For the kernel function we inject `const` definitions for each
+    // `#[kernel(...)]` parameter so that symbolic names like `BLOCK_SIZE`
+    // are valid Rust identifiers in the re-emitted body.
     let device_fns = &module.device_fns;
-    let kernel_fn = &module.kernel.func;
+    let mut kernel_fn = module.kernel.func.clone();
+
+    // Reserved meta-only params that are NOT user constants.
+    let meta_only: std::collections::HashSet<&str> =
+        ["num_warps", "num_stages"].iter().copied().collect();
+
+    // Build `const NAME: TYPE = VALUE;` statements for each user constant.
+    let mut const_stmts: Vec<syn::Stmt> = Vec::new();
+    for (name, lit) in &module.kernel.meta.params {
+        if meta_only.contains(name.as_str()) {
+            continue;
+        }
+        let ident = syn::Ident::new(name, proc_macro2::Span::call_site());
+        let stmt: syn::Stmt = match lit {
+            syn::Lit::Int(int_lit) => {
+                let val: i32 = int_lit.base10_parse().unwrap_or(0);
+                syn::parse_quote! {
+                    #[allow(non_snake_case, dead_code)]
+                    const #ident: i32 = #val;
+                }
+            }
+            syn::Lit::Float(float_lit) => {
+                let val: f32 = float_lit.base10_parse().unwrap_or(0.0);
+                syn::parse_quote! {
+                    #[allow(non_snake_case, dead_code)]
+                    const #ident: f32 = #val;
+                }
+            }
+            _ => continue,
+        };
+        const_stmts.push(stmt);
+    }
+
+    // Prepend const definitions to the kernel function body.
+    let original_stmts = kernel_fn.block.stmts.clone();
+    kernel_fn.block.stmts = const_stmts;
+    kernel_fn.block.stmts.extend(original_stmts);
+
+    let num_warps = module.kernel.meta.num_warps() as i32;
+    let num_stages = module.kernel.meta.num_stages() as i32;
+
+    // ── Generate the launcher struct ────────────────────────────────────
+    let launcher_tokens = module_parser::generate_launcher_tokens(&module, &mlir_text);
 
     let expanded = quote! {
         #(#device_fns)*
@@ -193,6 +244,16 @@ pub fn triton_module(input: TokenStream) -> TokenStream {
         /// Auto-generated MLIR text for this triton module.
         #[allow(dead_code)]
         const MLIR: &str = #mlir_text;
+
+        /// Number of warps configured for this kernel (from `#[kernel(...)]`).
+        #[allow(dead_code)]
+        const NUM_WARPS: i32 = #num_warps;
+
+        /// Number of pipeline stages configured for this kernel (from `#[kernel(...)]`).
+        #[allow(dead_code)]
+        const NUM_STAGES: i32 = #num_stages;
+
+        #launcher_tokens
     };
 
     expanded.into()

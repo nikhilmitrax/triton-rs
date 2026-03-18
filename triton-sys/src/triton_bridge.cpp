@@ -3,7 +3,7 @@
 /// Uses the actual Triton compiler dialects and lowering passes to
 /// compile Triton-dialect MLIR down to PTX assembly.
 
-#include "triton-sys/include/triton_bridge.h"
+#include "triton-sys/src/lib.rs.h"
 
 #include <string>
 #include <mutex>
@@ -79,14 +79,13 @@ static void init_llvm_targets() {
 // ─── Configuration ───────────────────────────────────────────────────
 static constexpr int kComputeCapability = 75;  // sm_75 (Turing / RTX 2060)
 static constexpr int kPtxVersion = 80;         // PTX 8.0
-static constexpr int kNumWarps = 4;
 static constexpr int kThreadsPerWarp = 32;
 static constexpr int kNumCTAs = 1;
-static constexpr int kNumStages = 3;
 
 // ─── Main compilation entry point ────────────────────────────────────
 
-rust::String compile_mlir_to_ptx(rust::Str mlir_text) {
+CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages) {
+    (void)num_stages;  // TODO: use for software pipelining pass when available
     init_llvm_targets();
 
     // 1. Set up MLIR context with all required dialects
@@ -125,6 +124,23 @@ rust::String compile_mlir_to_ptx(rust::Str mlir_text) {
         throw std::runtime_error("Failed to parse MLIR module");
     }
 
+    // 2b. Extract kernel name from first public tt.func before lowering
+    std::string kernel_name;
+    module->walk([&](mlir::triton::FuncOp funcOp) {
+        if (kernel_name.empty() &&
+            funcOp.getVisibility() == mlir::SymbolTable::Visibility::Public) {
+            kernel_name = funcOp.getName().str();
+        }
+    });
+    if (kernel_name.empty()) {
+        // Fallback: try any FuncOp
+        module->walk([&](mlir::func::FuncOp funcOp) {
+            if (kernel_name.empty()) {
+                kernel_name = funcOp.getName().str();
+            }
+        });
+    }
+
     // 3. Run the Triton lowering pipeline
     //
     // This follows the Triton compiler's pass ordering:
@@ -141,7 +157,7 @@ rust::String compile_mlir_to_ptx(rust::Str mlir_text) {
     std::string target = "cuda:" + std::to_string(kComputeCapability);
     mlir::triton::ConvertTritonToTritonGPUOptions ttgOptions;
     ttgOptions.target = target;
-    ttgOptions.numWarps = kNumWarps;
+    ttgOptions.numWarps = num_warps;
     ttgOptions.threadsPerWarp = kThreadsPerWarp;
     ttgOptions.numCTAs = kNumCTAs;
     pm.addPass(mlir::triton::createConvertTritonToTritonGPU(ttgOptions));
@@ -193,14 +209,20 @@ rust::String compile_mlir_to_ptx(rust::Str mlir_text) {
             "Triton MLIR pass pipeline failed. Module state:\n" + mod_str);
     }
 
-    // 4. Translate MLIR (LLVM dialect) → LLVM IR
+    // 4. Query shared memory size from the ttg.shared module attribute
+    uint32_t shared_mem_bytes = 0;
+    if (auto sharedAttr = (*module)->getAttrOfType<mlir::IntegerAttr>("ttg.shared")) {
+        shared_mem_bytes = static_cast<uint32_t>(sharedAttr.getInt());
+    }
+
+    // 5. Translate MLIR (LLVM dialect) → LLVM IR
     llvm::LLVMContext llvm_ctx;
     auto llvm_module = mlir::translateModuleToLLVMIR(*module, llvm_ctx);
     if (!llvm_module) {
         throw std::runtime_error("Failed to translate MLIR to LLVM IR");
     }
 
-    // 5. Compile LLVM IR → PTX via NVPTX backend
+    // 6. Compile LLVM IR → PTX via NVPTX backend
     llvm::Triple target_triple("nvptx64-nvidia-cuda");
     llvm_module->setTargetTriple(target_triple);
 
@@ -238,6 +260,10 @@ rust::String compile_mlir_to_ptx(rust::Str mlir_text) {
     }
     codegen_pm.run(*llvm_module);
 
-    // 6. Return the PTX string
-    return rust::String(ptx_buf.data(), ptx_buf.size());
+    // 7. Return the CompilationResult
+    CompilationResult result;
+    result.ptx = rust::String(ptx_buf.data(), ptx_buf.size());
+    result.shared_mem_bytes = shared_mem_bytes;
+    result.kernel_name = rust::String(kernel_name.data(), kernel_name.size());
+    return result;
 }

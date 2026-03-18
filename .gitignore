@@ -32,6 +32,8 @@ Thumbs.db
 # Triton build artifacts
 triton-sys/build/
 triton-sys/triton/
+/triton-src/
+/triton-install/
 
 # Environment
 .env

@@ -3,14 +3,13 @@
 //! End-to-end demonstration:
 //! 1. Write a matmul kernel in the Triton DSL via `triton_module!`
 //! 2. Compile the generated MLIR → PTX via the Triton compiler
-//! 3. Launch the kernel on GPU via cudarc
+//! 3. Launch the kernel on GPU via the auto-generated `MatmulLauncher`
 //! 4. Validate results against a CPU reference implementation
 
 use triton_core::{Tensor, triton};
 use triton_dsl_macro::triton_module;
 
-use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
-use cudarc::nvrtc::Ptx;
+use cudarc::driver::CudaContext;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Matmul kernel definition
@@ -20,7 +19,7 @@ use cudarc::nvrtc::Ptx;
 triton_module! {
     #[kernel(BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32)]
     fn matmul(
-        a: &Tensor, b: &Tensor, c: &Tensor,
+        a: &Tensor, b: &Tensor, c: &mut Tensor,
         M: i32, N: i32, K: i32
     ) {
         // ── Block tile indices ───────────────────────────────────────
@@ -30,20 +29,20 @@ triton_module! {
         // ── Row/column offsets for this block ────────────────────────
         // offs_m = pid_m * 64 + arange(0, 64)    →  tensor<64xi32>
         // Auto-splat handles (i32 * i32) + tensor<64xi32>
-        let offs_m = pid_m * 64 + triton::arange(0, 64);
-        let offs_n = pid_n * 64 + triton::arange(0, 64);
+        let offs_m = pid_m * BLOCK_M + triton::arange(0, BLOCK_M);
+        let offs_n = pid_n * BLOCK_N + triton::arange(0, BLOCK_N);
 
         // ── Expand to 2D for broadcasting ────────────────────────────
         let offs_m_col = offs_m.expand_dims(1);    // tensor<64x1xi32>
         let offs_n_row = offs_n.expand_dims(0);    // tensor<1x64xi32>
 
         // ── Zero accumulator ─────────────────────────────────────────
-        let mut acc = triton::zeros(64, 64);        // tensor<64x64xf32>
+        let mut acc = triton::zeros(BLOCK_M, BLOCK_N);        // tensor<64x64xf32>
 
         // ── Main K-dimension reduction loop ──────────────────────────
-        for k in triton::range(0, K, 32) {
-            // Current K-offsets: arange(0, 32) + k
-            let offs_k = triton::arange(0, 32) + k;
+        for k in triton::range(0, K, BLOCK_K) {
+            // Current K-offsets: arange(0, BLOCK_K) + k
+            let offs_k = triton::arange(0, BLOCK_K) + k;
             let offs_k_row = offs_k.expand_dims(0); // tensor<1x32xi32>
             let offs_k_col = offs_k.expand_dims(1); // tensor<32x1xi32>
 
@@ -78,7 +77,6 @@ triton_module! {
 const DIM_M: usize = 64;
 const DIM_N: usize = 64;
 const DIM_K: usize = 32;
-const BLOCK_SIZE: u32 = 128;
 
 /// CPU reference matmul: C = A × B
 fn cpu_matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
@@ -101,20 +99,17 @@ fn main() -> anyhow::Result<()> {
     println!("╚══════════════════════════════════════════════════════╝");
     println!();
 
-    // ── Step 1: Show the generated MLIR ──────────────────────────────
-    println!("── Step 1: Generated MLIR ──────────────────────────────");
-    println!("{}", MLIR);
-
-    // ── Step 2: Compile MLIR → PTX ───────────────────────────────────
-    println!("── Step 2: Compiling MLIR → PTX ────────────────────────");
-    let ptx_string = triton_backend::compile_mlir_to_ptx(MLIR)
-        .map_err(|e| anyhow::anyhow!("Triton compilation failed: {}", e))?;
-    println!("  ✓ PTX generated ({} bytes)", ptx_string.len());
-    for line in ptx_string.lines().take(5) {
-        println!("    {}", line);
-    }
-    println!("    ...");
+    // ── Step 1: Inspect via launcher ─────────────────────────────────
+    println!("── Step 1: Launcher Inspection ──────────────────────────");
+    println!("  Struct:        MatmulLauncher");
+    println!("  NUM_WARPS:     {}", MatmulLauncher::NUM_WARPS);
+    println!("  NUM_STAGES:    {}", MatmulLauncher::NUM_STAGES);
+    println!("  NUM_USER_ARGS: {}", MatmulLauncher::NUM_USER_ARGS);
     println!();
+
+    // ── Step 2: Show the generated MLIR ──────────────────────────────
+    println!("── Step 2: Generated MLIR ──────────────────────────────");
+    println!("{}", MatmulLauncher::MLIR);
 
     // ── Step 3: Initialize CUDA ──────────────────────────────────────
     println!("── Step 3: Initializing CUDA ────────────────────────────");
@@ -123,69 +118,46 @@ fn main() -> anyhow::Result<()> {
     println!("  ✓ CUDA initialized on device 0");
     println!();
 
-    // ── Step 4: Load PTX and get kernel function ─────────────────────
-    println!("── Step 4: Loading kernel ────────────────────────────────");
-    let ptx = Ptx::from_src(ptx_string);
-    let module = ctx.load_module(ptx)?;
-    let kernel = module.load_function("matmul")?;
-    println!("  ✓ Kernel 'matmul' loaded");
-    println!();
-
-    // ── Step 5: Prepare host data ────────────────────────────────────
-    println!("── Step 5: Preparing data ({}×{} × {}×{}) ─────────────", DIM_M, DIM_K, DIM_K, DIM_N);
+    // ── Step 4: Prepare host data ────────────────────────────────────
+    println!("── Step 4: Preparing data ({}×{} × {}×{}) ─────────────", DIM_M, DIM_K, DIM_K, DIM_N);
     let a_host: Vec<f32> = (0..DIM_M * DIM_K).map(|i| (i as f32) * 0.01).collect();
     let b_host: Vec<f32> = (0..DIM_K * DIM_N).map(|i| (i as f32) * 0.01).collect();
     let c_expected = cpu_matmul(&a_host, &b_host, DIM_M, DIM_N, DIM_K);
     println!("  ✓ CPU reference computed");
     println!();
 
-    // ── Step 6: Copy to device ───────────────────────────────────────
-    println!("── Step 6: Copying to GPU ────────────────────────────────");
+    // ── Step 5: Allocate device memory ───────────────────────────────
+    println!("── Step 5: Allocating device memory ───────────────────────");
     let a_dev = stream.memcpy_stod(&a_host)?;
     let b_dev = stream.memcpy_stod(&b_host)?;
     let mut c_dev = stream.alloc_zeros::<f32>(DIM_M * DIM_N)?;
-    println!("  ✓ Buffers allocated and copied");
+    println!("  ✓ All buffers allocated");
     println!();
 
-    // ── Step 7: Launch kernel ────────────────────────────────────────
+    // ── Step 6: Launch via auto-generated launcher ───────────────────
     let grid_m = (DIM_M as u32 + 63) / 64;
     let grid_n = (DIM_N as u32 + 63) / 64;
-    let config = LaunchConfig {
-        grid_dim: (grid_m, grid_n, 1),
-        block_dim: (BLOCK_SIZE, 1, 1),
-        shared_mem_bytes: 32768,  // Shared memory for dot product tiles
-    };
 
-    println!("── Step 7: Launching kernel ─────────────────────────────");
-    println!("  grid=({}, {}, 1) block=({}, 1, 1)", grid_m, grid_n, BLOCK_SIZE);
+    println!("── Step 6: Launching kernel via MatmulLauncher ──────────");
+    println!("  grid=({}, {}, 1)", grid_m, grid_n);
 
     let m_param = DIM_M as i32;
     let n_param = DIM_N as i32;
     let k_param = DIM_K as i32;
 
-    // Triton compiler adds scratch params
-    let scratch1 = stream.alloc_zeros::<u8>(1)?;
-    let scratch2 = stream.alloc_zeros::<u8>(1)?;
-
-    unsafe {
-        let mut builder = stream.launch_builder(&kernel);
-        builder.arg(&a_dev);
-        builder.arg(&b_dev);
-        builder.arg(&mut c_dev);
-        builder.arg(&m_param);
-        builder.arg(&n_param);
-        builder.arg(&k_param);
-        builder.arg(&scratch1);
-        builder.arg(&scratch2);
-        builder.launch(config)?;
-    };
+    MatmulLauncher::launch(
+        &stream,
+        grid_m, grid_n, 1,
+        &a_dev, &b_dev, &mut c_dev,
+        m_param, n_param, k_param,
+    )?;
 
     stream.synchronize()?;
     println!("  ✓ Kernel executed");
     println!();
 
-    // ── Step 8: Validate results ─────────────────────────────────────
-    println!("── Step 8: Validating results ─────────────────────────────");
+    // ── Step 7: Validate results ─────────────────────────────────────
+    println!("── Step 7: Validating results ─────────────────────────────");
     let c_host: Vec<f32> = stream.memcpy_dtov(&c_dev)?;
 
     let mut max_err: f32 = 0.0;

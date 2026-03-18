@@ -23,10 +23,10 @@ fn main() {
         .unwrap_or_else(|_| format!("{}/llvm-triton", home));
 
     let triton_install = env::var("TRITON_INSTALL_DIR")
-        .unwrap_or_else(|_| format!("{}/triton-install", home));
+        .unwrap_or_else(|_| format!("{}/triton-install", workspace_dir.display()));
 
     let triton_src = env::var("TRITON_SRC_DIR")
-        .unwrap_or_else(|_| format!("{}/triton-src", home));
+        .unwrap_or_else(|_| format!("{}/triton-src", workspace_dir.display()));
 
     let cuda_home = env::var("CUDA_HOME")
         .or_else(|_| env::var("CUDA_PATH"))

@@ -9,6 +9,8 @@
 use quote::quote;
 use syn::{BinOp, Expr, Lit, Stmt};
 
+use std::collections::HashMap;
+
 use crate::ir_builder::IRBuilder;
 use crate::types::TritonType;
 
@@ -25,12 +27,18 @@ use std::collections::HashSet;
 pub struct AstWalker<'a> {
     /// The builder used to construct MLIR operations.
     pub builder: &'a mut IRBuilder,
+    /// Compile-time constants from `#[kernel(BLOCK_SIZE = 64, ...)]`.
+    /// Maps constant names to their literal values.
+    pub constants: HashMap<String, Lit>,
 }
 
 impl<'a> AstWalker<'a> {
     /// Create a new walker targeting the given builder.
-    pub fn new(builder: &'a mut IRBuilder) -> Self {
-        Self { builder }
+    ///
+    /// `constants` is the map of compile-time constants from the
+    /// `#[kernel(...)]` attribute (e.g. `BLOCK_SIZE → 64`).
+    pub fn new(builder: &'a mut IRBuilder, constants: HashMap<String, Lit>) -> Self {
+        Self { builder, constants }
     }
 
     // ── Function-level walk ──────────────────────────────────────────
@@ -151,6 +159,9 @@ impl<'a> AstWalker<'a> {
                 let name = path_to_string(path);
                 if let Some(var) = self.builder.symbols.lookup_var(&name) {
                     (var.id, var.ty)
+                } else if let Some(lit) = self.constants.get(&name).cloned() {
+                    // Resolve compile-time constant from #[kernel(...)]
+                    self.walk_literal(&lit)
                 } else {
                     // Try the full path as a fallback (for qualified names).
                     let full = path_to_full_string(path);
@@ -237,10 +248,22 @@ impl<'a> AstWalker<'a> {
                 (r, result_ty)
             }
             BinOp::Lt(_) => {
-                // Result of comparison: same shape but i1 element type
-                // For now emit with same type as operands (Triton handles this)
-                let res = self.builder.build_cmpi("slt", &lhs_id, &rhs_id, result_ty.clone());
-                (res, result_ty)
+                self.builder.build_cmpi("slt", &lhs_id, &rhs_id, result_ty)
+            }
+            BinOp::Gt(_) => {
+                self.builder.build_cmpi("sgt", &lhs_id, &rhs_id, result_ty)
+            }
+            BinOp::Le(_) => {
+                self.builder.build_cmpi("sle", &lhs_id, &rhs_id, result_ty)
+            }
+            BinOp::Ge(_) => {
+                self.builder.build_cmpi("sge", &lhs_id, &rhs_id, result_ty)
+            }
+            BinOp::Eq(_) => {
+                self.builder.build_cmpi("eq", &lhs_id, &rhs_id, result_ty)
+            }
+            BinOp::Ne(_) => {
+                self.builder.build_cmpi("ne", &lhs_id, &rhs_id, result_ty)
             }
             _ => {
                 let op = &bin.op;
@@ -293,9 +316,15 @@ impl<'a> AstWalker<'a> {
             }
 
             // Both tensors — try broadcasting
-            (TritonType::Tensor(ref sa, ref ea), TritonType::Tensor(ref sb, ref eb))
-                if ea == eb =>
-            {
+            (TritonType::Tensor(ref sa, ref ea), TritonType::Tensor(ref sb, ref eb)) => {
+                // ── Type mismatch check ───────────────────────────────
+                if ea != eb {
+                    panic!(
+                        "Type mismatch in binary operation: cannot combine {} and {}",
+                        lhs_ty, rhs_ty
+                    );
+                }
+
                 if sa == sb {
                     return lhs_ty.clone(); // Already matching
                 }
@@ -382,7 +411,7 @@ impl<'a> AstWalker<'a> {
         } else if func_str.contains("arange") {
             self.walk_arange(call)
         } else if func_str.contains("zeros") {
-            self.walk_zeros(call)
+            self.walk_zeros(call, func_expr)
         } else if func_str.contains("dot") {
             self.walk_dot(call)
         } else if func_str.contains("load") {
@@ -519,20 +548,27 @@ impl<'a> AstWalker<'a> {
     fn walk_arange(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
         let args: Vec<&Expr> = call.args.iter().collect();
 
-        // Try to extract literal start/end values.
-        let start = args.first().and_then(|e| extract_int_literal(e)).unwrap_or(0);
-        let end = args.get(1).and_then(|e| extract_int_literal(e)).unwrap_or(64);
+        // Try to extract literal or constant start/end values.
+        let start = args.first().and_then(|e| self.resolve_int_expr(e)).unwrap_or(0);
+        let end = args.get(1).and_then(|e| self.resolve_int_expr(e)).unwrap_or(64);
 
         self.builder.build_make_range(start, end)
     }
 
-    /// Handle `triton::zeros(M, N)` → `arith.constant dense<0.0> : tensor<MxNxf32>`.
-    fn walk_zeros(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+    /// Handle `triton::zeros(M, N)` or `triton::zeros::<f16>(M, N)`.
+    ///
+    /// Extracts element type from turbofish generics if present,
+    /// otherwise defaults to `F32`.
+    fn walk_zeros(
+        &mut self,
+        call: &syn::ExprCall,
+        func_expr: &Expr,
+    ) -> (String, TritonType) {
         let args: Vec<&Expr> = call.args.iter().collect();
 
         let mut shape = Vec::new();
         for arg in &args {
-            if let Some(val) = extract_int_literal(arg) {
+            if let Some(val) = self.resolve_int_expr(arg) {
                 shape.push(val as usize);
             } else {
                 shape.push(64); // fallback
@@ -542,8 +578,18 @@ impl<'a> AstWalker<'a> {
             shape = vec![64, 64];
         }
 
+        // Extract element type from turbofish: triton::zeros::<f16>(...)
+        let elem_ty = extract_turbofish_type(func_expr).unwrap_or(TritonType::F32);
+
+        // Choose appropriate zero literal for the element type.
+        let zero_literal = if elem_ty.is_float_elem() {
+            "0.000000e+00"
+        } else {
+            "0"
+        };
+
         self.builder
-            .build_constant_dense("0.000000e+00", shape, TritonType::F32)
+            .build_constant_dense(zero_literal, shape, elem_ty)
     }
 
     /// Handle `triton::dot(a, b, c)` → `tt.dot`.
@@ -769,6 +815,32 @@ impl<'a> AstWalker<'a> {
             (c0.clone(), c1.clone(), c0)
         }
     }
+
+    // ── Compile-time constant resolution ─────────────────────────────
+
+    /// Try to resolve an expression to a compile-time integer value.
+    ///
+    /// Handles two cases:
+    /// 1. Integer literals (e.g. `0`, `64`)
+    /// 2. Identifiers that map to constants from `#[kernel(BLOCK_SIZE = 64)]`
+    ///
+    /// This is a constant-aware replacement for `extract_int_literal`.
+    fn resolve_int_expr(&self, expr: &Expr) -> Option<i32> {
+        // Case 1: direct integer literal
+        if let Some(val) = extract_int_literal(expr) {
+            return Some(val);
+        }
+        // Case 2: identifier referencing a compile-time constant
+        if let Expr::Path(path) = expr {
+            let name = path_to_string(path);
+            if let Some(lit) = self.constants.get(&name) {
+                if let Lit::Int(int_lit) = lit {
+                    return int_lit.base10_digits().parse().ok();
+                }
+            }
+        }
+        None
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════
@@ -777,26 +849,90 @@ impl<'a> AstWalker<'a> {
 
 /// Convert a `syn::Type` to the corresponding [`TritonType`].
 ///
+/// Uses `syn` AST inspection (not string matching) for reliable
+/// extraction of generic type parameters.
+///
 /// Handles the common Rust types used in Triton DSL kernels:
-/// - `&Tensor` / `&mut Tensor` → `Ptr(F32)`
+/// - `&Tensor<f32>` / `&mut Tensor<f32>` → `Ptr(F32)`
+/// - `&Tensor<f16>` → `Ptr(F16)`
+/// - `&Tensor<i32>` → `Ptr(I32)`
+/// - `&Tensor` (bare, no generic) → `Ptr(F32)` (backward compat)
 /// - `usize`, `u32`, `i32` → `I32`
 /// - `f32` → `F32`
 /// - `f16` → `F16`
-/// - `bool` → `I32` (MLIR has no bool; we use i32 / i1)
+/// - `bool` → `I1`
 pub fn rust_type_to_triton(ty: &syn::Type) -> TritonType {
-    let ty_str = quote!(#ty).to_string();
+    match ty {
+        // Peel off references: &T, &mut T → recurse on inner type
+        syn::Type::Reference(ref_ty) => rust_type_to_triton(&ref_ty.elem),
 
-    if ty_str.contains("Tensor") {
-        TritonType::Ptr(Box::new(TritonType::F32))
-    } else if ty_str.contains("usize") || ty_str.contains("u32") || ty_str.contains("i32") {
-        TritonType::I32
-    } else if ty_str.contains("f32") {
-        TritonType::F32
-    } else if ty_str.contains("f16") {
-        TritonType::F16
-    } else {
-        TritonType::I32 // conservative default
+        // Path types: Tensor<T>, f32, i32, etc.
+        syn::Type::Path(type_path) => {
+            if let Some(segment) = type_path.path.segments.last() {
+                let ident = segment.ident.to_string();
+                match ident.as_str() {
+                    "Tensor" => {
+                        // Extract generic type parameter if present
+                        let elem_ty = extract_generic_type_arg(segment)
+                            .unwrap_or(TritonType::F32);
+                        TritonType::Ptr(Box::new(elem_ty))
+                    }
+                    "f32" => TritonType::F32,
+                    "f16" => TritonType::F16,
+                    "i32" => TritonType::I32,
+                    "u32" | "usize" => TritonType::I32,
+                    "bool" => TritonType::I1,
+                    _ => TritonType::I32, // conservative default
+                }
+            } else {
+                TritonType::I32 // conservative default
+            }
+        }
+
+        // Fallback for other type forms
+        _ => {
+            // Fall back to string matching for unusual type syntax
+            let ty_str = quote!(#ty).to_string();
+            if ty_str.contains("Tensor") {
+                TritonType::Ptr(Box::new(TritonType::F32))
+            } else if ty_str.contains("f32") {
+                TritonType::F32
+            } else if ty_str.contains("f16") {
+                TritonType::F16
+            } else {
+                TritonType::I32
+            }
+        }
     }
+}
+
+/// Extract the first generic type argument from a path segment.
+///
+/// For `Tensor<f16>`, returns `Some(TritonType::F16)`.
+/// For `Tensor` (no generics), returns `None`.
+fn extract_generic_type_arg(segment: &syn::PathSegment) -> Option<TritonType> {
+    if let syn::PathArguments::AngleBracketed(ref args) = segment.arguments {
+        for arg in &args.args {
+            if let syn::GenericArgument::Type(inner_ty) = arg {
+                return Some(rust_type_to_triton(inner_ty));
+            }
+        }
+    }
+    None
+}
+
+/// Extract a turbofish type parameter from a function call expression.
+///
+/// For `triton::zeros::<f16>(...)`, returns `Some(TritonType::F16)`.
+/// For `triton::zeros(...)` (no turbofish), returns `None`.
+fn extract_turbofish_type(func_expr: &Expr) -> Option<TritonType> {
+    if let Expr::Path(expr_path) = func_expr {
+        // The turbofish is on the last segment: `zeros::<f16>`
+        if let Some(segment) = expr_path.path.segments.last() {
+            return extract_generic_type_arg(segment);
+        }
+    }
+    None
 }
 
 /// Extracts the last segment of a path expression as a string.
@@ -920,13 +1056,29 @@ fn collect_assigns_in_expr(expr: &Expr, out: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use syn::Lit;
 
     /// Helper: parse a `quote!`-d function, walk it, return the MLIR text.
     fn walk_and_finish(tokens: proc_macro2::TokenStream, is_public: bool) -> String {
         let func: syn::ItemFn = syn::parse2(tokens).expect("failed to parse test function");
         let mut builder = IRBuilder::new();
         {
-            let mut walker = AstWalker::new(&mut builder);
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, is_public);
+        }
+        builder.finish()
+    }
+
+    /// Helper: parse with constants, walk, return MLIR text.
+    fn walk_and_finish_with_constants(
+        tokens: proc_macro2::TokenStream,
+        is_public: bool,
+        constants: HashMap<String, Lit>,
+    ) -> String {
+        let func: syn::ItemFn = syn::parse2(tokens).expect("failed to parse test function");
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, constants);
             walker.walk_fn(&func, is_public);
         }
         builder.finish()
@@ -982,7 +1134,7 @@ mod tests {
 
         let mut builder = IRBuilder::new();
         {
-            let mut walker = AstWalker::new(&mut builder);
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
             walker.walk_fn(&func, false);
         }
 
@@ -1121,7 +1273,7 @@ mod tests {
 
         let mut builder = IRBuilder::new();
         {
-            let mut walker = AstWalker::new(&mut builder);
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
             walker.walk_fn(&func, false);
         }
 
@@ -1286,5 +1438,407 @@ mod tests {
 
         // Return
         assert!(mlir.contains("tt.return"), "should have tt.return");
+    }
+
+    // ── Comparison operator tests ─────────────────────────────────────
+
+    #[test]
+    fn walk_all_comparison_ops() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(a: i32, b: i32) {
+                    let lt = a < b;
+                    let gt = a > b;
+                    let le = a <= b;
+                    let ge = a >= b;
+                    let eq = a == b;
+                    let ne = a != b;
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- Comparison ops MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("arith.cmpi slt,"), "should emit slt for <");
+        assert!(mlir.contains("arith.cmpi sgt,"), "should emit sgt for >");
+        assert!(mlir.contains("arith.cmpi sle,"), "should emit sle for <=");
+        assert!(mlir.contains("arith.cmpi sge,"), "should emit sge for >=");
+        assert!(mlir.contains("arith.cmpi eq,"), "should emit eq for ==");
+        assert!(mlir.contains("arith.cmpi ne,"), "should emit ne for !=");
+    }
+
+    #[test]
+    fn walk_comparison_result_i1_type() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn(a: i32, b: i32) {
+                let mask = a < b;
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, false);
+        }
+
+        let var = builder.symbols.lookup_var("mask");
+        assert!(var.is_some(), "mask should be in the symbol table");
+        let var = var.unwrap();
+        assert_eq!(
+            var.ty,
+            TritonType::I1,
+            "comparison result should have I1 type"
+        );
+    }
+
+    #[test]
+    fn walk_masked_load_with_comparison() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(ptr: &Tensor, N: usize) {
+                    let pid = triton::program_id(0);
+                    let offset = pid * 64;
+                    let mask = offset < N;
+                    let val = triton::load(ptr + offset, mask);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- Masked load MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("arith.cmpi slt,"), "should have comparison");
+        assert!(mlir.contains("tt.load"), "should have load");
+    }
+
+    #[test]
+    fn walk_masked_store_with_comparison() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(ptr: &Tensor, val: &Tensor, N: usize) {
+                    let pid = triton::program_id(0);
+                    let offset = pid * 64;
+                    let mask = offset < N;
+                    let out_ptr = ptr + offset;
+                    triton::store(out_ptr, val + offset, mask);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- Masked store MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("arith.cmpi slt,"), "should have comparison");
+        assert!(mlir.contains("tt.store"), "should have store");
+    }
+
+    // ── Type propagation tests ────────────────────────────────────────
+
+    #[test]
+    fn parse_tensor_f32_generic() {
+        let ty: syn::Type = syn::parse_str("&Tensor<f32>").unwrap();
+        assert_eq!(
+            rust_type_to_triton(&ty),
+            TritonType::Ptr(Box::new(TritonType::F32)),
+        );
+    }
+
+    #[test]
+    fn parse_tensor_f16_generic() {
+        let ty: syn::Type = syn::parse_str("&Tensor<f16>").unwrap();
+        assert_eq!(
+            rust_type_to_triton(&ty),
+            TritonType::Ptr(Box::new(TritonType::F16)),
+        );
+    }
+
+    #[test]
+    fn parse_tensor_i32_generic() {
+        let ty: syn::Type = syn::parse_str("&Tensor<i32>").unwrap();
+        assert_eq!(
+            rust_type_to_triton(&ty),
+            TritonType::Ptr(Box::new(TritonType::I32)),
+        );
+    }
+
+    #[test]
+    fn parse_tensor_bare_backward_compat() {
+        let ty: syn::Type = syn::parse_str("&Tensor").unwrap();
+        assert_eq!(
+            rust_type_to_triton(&ty),
+            TritonType::Ptr(Box::new(TritonType::F32)),
+            "bare &Tensor should default to Ptr(F32)"
+        );
+    }
+
+    #[test]
+    fn parse_mut_tensor_f16() {
+        let ty: syn::Type = syn::parse_str("&mut Tensor<f16>").unwrap();
+        assert_eq!(
+            rust_type_to_triton(&ty),
+            TritonType::Ptr(Box::new(TritonType::F16)),
+        );
+    }
+
+    #[test]
+    fn parse_scalar_types() {
+        assert_eq!(rust_type_to_triton(&syn::parse_str("f32").unwrap()), TritonType::F32);
+        assert_eq!(rust_type_to_triton(&syn::parse_str("f16").unwrap()), TritonType::F16);
+        assert_eq!(rust_type_to_triton(&syn::parse_str("i32").unwrap()), TritonType::I32);
+        assert_eq!(rust_type_to_triton(&syn::parse_str("usize").unwrap()), TritonType::I32);
+        assert_eq!(rust_type_to_triton(&syn::parse_str("bool").unwrap()), TritonType::I1);
+    }
+
+    #[test]
+    fn walk_kernel_f16_signature() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn kernel(a: &Tensor<f16>, b: &Tensor<f16>) {
+                    let _ = triton::program_id(0);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- f16 kernel MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("!tt.ptr<f16>"),
+            "f16 tensor should produce !tt.ptr<f16> in signature"
+        );
+    }
+
+    #[test]
+    fn walk_kernel_i32_tensor_signature() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn kernel(a: &Tensor<i32>) {
+                    let _ = triton::program_id(0);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- i32 tensor kernel MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("!tt.ptr<i32>"),
+            "i32 tensor should produce !tt.ptr<i32> in signature"
+        );
+    }
+
+    #[test]
+    fn walk_zeros_with_turbofish_f16() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let z = triton::zeros::<f16>(64, 64);
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- zeros f16 MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("tensor<64x64xf16>"),
+            "zeros::<f16> should produce tensor<64x64xf16>"
+        );
+    }
+
+    #[test]
+    fn walk_zeros_default_f32() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let z = triton::zeros(64, 64);
+                }
+            },
+            false,
+        );
+
+        assert!(
+            mlir.contains("tensor<64x64xf32>"),
+            "zeros without turbofish should default to f32"
+        );
+    }
+
+    #[test]
+    fn walk_zeros_i32_turbofish() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let z = triton::zeros::<i32>(64, 64);
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- zeros i32 MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("tensor<64x64xi32>"),
+            "zeros::<i32> should produce tensor<64x64xi32>"
+        );
+        // Integer zeros should use "0" not "0.000000e+00"
+        assert!(
+            mlir.contains("dense<0>"),
+            "integer zeros should use dense<0>"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Type mismatch")]
+    fn type_mismatch_panics() {
+        // This should panic because we're trying to add f32 and i32 tensors
+        walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let a = triton::zeros(64, 64);           // f32 by default
+                    let b = triton::zeros::<i32>(64, 64);    // i32
+                    let c = a + b;                           // type mismatch!
+                }
+            },
+            false,
+        );
+    }
+
+    // ── Constant resolution tests ─────────────────────────────────────
+
+    #[test]
+    fn walk_arange_with_constant() {
+        let mut constants = HashMap::new();
+        constants.insert(
+            "BLOCK_SIZE".to_string(),
+            Lit::Int(syn::LitInt::new("64", proc_macro2::Span::call_site())),
+        );
+
+        let mlir = walk_and_finish_with_constants(
+            quote::quote! {
+                fn test_fn() {
+                    let r = triton::arange(0, BLOCK_SIZE);
+                }
+            },
+            false,
+            constants,
+        );
+
+        eprintln!("--- arange with constant MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("tensor<64xi32>"),
+            "BLOCK_SIZE should resolve to 64 in make_range"
+        );
+    }
+
+    #[test]
+    fn walk_constant_resolves_to_arith_constant() {
+        let mut constants = HashMap::new();
+        constants.insert(
+            "BLOCK_SIZE".to_string(),
+            Lit::Int(syn::LitInt::new("64", proc_macro2::Span::call_site())),
+        );
+
+        let mlir = walk_and_finish_with_constants(
+            quote::quote! {
+                fn test_fn(pid: i32) {
+                    let offset = pid * BLOCK_SIZE;
+                }
+            },
+            false,
+            constants,
+        );
+
+        eprintln!("--- constant in expr MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("arith.constant 64 : i32"),
+            "BLOCK_SIZE in expression should emit arith.constant 64"
+        );
+    }
+
+    // ── Integration test: masked vector add ───────────────────────────
+
+    #[test]
+    fn walk_masked_vector_add_with_constants() {
+        let mut constants = HashMap::new();
+        constants.insert(
+            "BLOCK_SIZE".to_string(),
+            Lit::Int(syn::LitInt::new("64", proc_macro2::Span::call_site())),
+        );
+
+        let mlir = walk_and_finish_with_constants(
+            quote::quote! {
+                fn add_vectors_safe(
+                    a: &Tensor<f32>,
+                    b: &Tensor<f32>,
+                    c: &mut Tensor<f32>,
+                    N: i32,
+                ) {
+                    let pid = triton::program_id(0);
+                    let offset = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
+
+                    // cmpi: offset < N → tensor<64xi1>
+                    let mask = offset < N;
+
+                    // masked loads
+                    let a_val = triton::load(a + offset, mask);
+                    let b_val = triton::load(b + offset, mask);
+
+                    let res = a_val + b_val;
+                    triton::store(c + offset, res, mask);
+                }
+            },
+            true,
+            constants,
+        );
+
+        eprintln!("═══ Masked Vector Add MLIR ═══\n{}", mlir);
+
+        // BLOCK_SIZE constant resolved → tensor<64xi32>
+        assert!(
+            mlir.contains("tensor<64xi32>"),
+            "make_range should produce tensor<64xi32> from BLOCK_SIZE=64"
+        );
+
+        // Comparison on tensor<64xi32> operands (result type tensor<64xi1>
+        // is tracked internally but arith.cmpi prints the operand type)
+        assert!(
+            mlir.contains("arith.cmpi slt,"),
+            "offset < N should produce arith.cmpi slt"
+        );
+        assert!(
+            mlir.contains("arith.cmpi slt,") && mlir.contains("tensor<64xi32>"),
+            "comparison should operate on tensor<64xi32> operands"
+        );
+
+        // Masked loads
+        assert!(
+            mlir.contains("tt.load"),
+            "should emit tt.load for masked vector loads"
+        );
+
+        // Masked store
+        assert!(
+            mlir.contains("tt.store"),
+            "should emit tt.store for masked vector store"
+        );
+
+        // Pointer arithmetic
+        assert!(
+            mlir.contains("tt.addptr"),
+            "ptr + offset should produce tt.addptr"
+        );
+
+        // Return
+        assert!(mlir.contains("tt.return"), "should have tt.return");
+
+        // Public function
+        assert!(
+            mlir.contains("tt.func public @add_vectors_safe"),
+            "should be a public kernel function"
+        );
     }
 }
