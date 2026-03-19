@@ -5,7 +5,7 @@
 //! while the `#[triton_kernel]` proc-macro inspects the AST.
 
 use std::marker::PhantomData;
-use std::ops::{Add, Div, Mul, Sub};
+use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Rem, Shl, Shr, Sub};
 
 // ── Placeholder f16 type ─────────────────────────────────────────────
 
@@ -45,6 +45,14 @@ impl<T> Tensor<T> {
     ///
     /// Maps to `tt.trans` in MLIR.
     pub fn trans(&self) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy cast — converts element type from `T` to `U`.
+    ///
+    /// Maps to `arith.sitofp`, `arith.fptosi`, `arith.truncf`, or
+    /// `arith.extf` depending on the source and target types.
+    pub fn cast<U>(&self) -> Tensor<U> {
         Tensor(PhantomData)
     }
 }
@@ -165,6 +173,42 @@ impl<T> Div for Tensor<T> {
     fn div(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
 }
 
+// Tensor<T> % Tensor<T> → Tensor<T>
+impl<T> Rem for Tensor<T> {
+    type Output = Tensor<T>;
+    fn rem(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> & Tensor<T> → Tensor<T>
+impl<T> BitAnd for Tensor<T> {
+    type Output = Tensor<T>;
+    fn bitand(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> | Tensor<T> → Tensor<T>
+impl<T> BitOr for Tensor<T> {
+    type Output = Tensor<T>;
+    fn bitor(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> ^ Tensor<T> → Tensor<T>
+impl<T> BitXor for Tensor<T> {
+    type Output = Tensor<T>;
+    fn bitxor(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> << Tensor<T> → Tensor<T>
+impl<T> Shl for Tensor<T> {
+    type Output = Tensor<T>;
+    fn shl(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
+// Tensor<T> >> Tensor<T> → Tensor<T>
+impl<T> Shr for Tensor<T> {
+    type Output = Tensor<T>;
+    fn shr(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
 // ── Comparison ops (for mask generation) ─────────────────────────────
 
 // Tensor<T> < i32  (and other comparisons)
@@ -281,6 +325,22 @@ pub mod triton {
     /// Maps to `tt.reduce` with `arith.maximumf` (float) or `arith.maxsi` (int)
     /// as the combination operation in MLIR.
     pub fn max<T>(_tensor: &Tensor<T>, _axis: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy atomic_add: atomically adds a value to the location pointed to.
+    ///
+    /// Maps to `tt.atomic_rmw fadd/add` in MLIR.
+    /// The optional mask controls which lanes participate.
+    pub fn atomic_add<T>(_ptr: Tensor<T>, _val: Tensor<T>, _mask: bool) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy atomic_max: atomically computes the maximum at the location pointed to.
+    ///
+    /// Maps to `tt.atomic_rmw max` in MLIR.
+    /// The optional mask controls which lanes participate.
+    pub fn atomic_max<T>(_ptr: Tensor<T>, _val: Tensor<T>, _mask: bool) -> Tensor<T> {
         Tensor(PhantomData)
     }
 }

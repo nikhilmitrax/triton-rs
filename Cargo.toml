@@ -14,6 +14,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
+description = "Write GPU kernels in Rust, compile through the Triton compiler, run on NVIDIA GPUs"
+repository = "https://github.com/nikhiljha/triton-rs"
+keywords = ["gpu", "cuda", "triton", "mlir", "kernel"]
+categories = ["compilers", "hardware-support"]
 
 [workspace.dependencies]
 # Proc-macro utilities

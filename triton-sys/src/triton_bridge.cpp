@@ -77,15 +77,22 @@ static void init_llvm_targets() {
 }
 
 // ─── Configuration ───────────────────────────────────────────────────
-static constexpr int kComputeCapability = 75;  // sm_75 (Turing / RTX 2060)
-static constexpr int kPtxVersion = 80;         // PTX 8.0
 static constexpr int kThreadsPerWarp = 32;
 static constexpr int kNumCTAs = 1;
 
+/// Derive the PTX ISA version from the compute capability.
+static int ptx_version_for_cc(int cc) {
+    if (cc >= 90) return 83;   // Hopper+
+    if (cc >= 80) return 80;   // Ampere+
+    return 75;                 // Turing / Volta
+}
+
 // ─── Main compilation entry point ────────────────────────────────────
 
-CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages) {
+CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages, int32_t compute_capability) {
     (void)num_stages;  // TODO: use for software pipelining pass when available
+    const int kComputeCapability = compute_capability;
+    const int kPtxVersion = ptx_version_for_cc(compute_capability);
     init_llvm_targets();
 
     // 1. Set up MLIR context with all required dialects

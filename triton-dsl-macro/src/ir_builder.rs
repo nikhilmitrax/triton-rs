@@ -566,6 +566,47 @@ impl IRBuilder {
         res
     }
 
+    /// `%res = tt.atomic_rmw <rmw_op>, %ptr, %val, %mask : (<ptr_ty>, <val_ty>, <mask_ty>) -> <val_ty>`
+    ///
+    /// `rmw_op` is one of `fadd`, `add`, `max`, `umax`, etc.
+    /// The result type matches the value type.
+    pub fn build_atomic_rmw(
+        &mut self,
+        rmw_op: &str,
+        ptr: &str,
+        val: &str,
+        mask: Option<&str>,
+        ptr_ty: TritonType,
+        val_ty: TritonType,
+    ) -> String {
+        let res = self.symbols.next_ssa();
+
+        // Build the mask type: same shape as val_ty but with i1 elements.
+        let mask_ty = val_ty.to_i1_result();
+
+        let attr = if let Some(m) = mask {
+            format!(
+                "{}, {}, {} : ({}, {}, {}) -> {}",
+                ptr, val, m, ptr_ty, val_ty, mask_ty, val_ty
+            )
+        } else {
+            format!(
+                "{}, {} : ({}, {}) -> {}",
+                ptr, val, ptr_ty, val_ty, val_ty
+            )
+        };
+
+        let op = MlirOperation {
+            result_ids: vec![res.clone()],
+            op_name: "tt.atomic_rmw".to_string(),
+            operands: vec![],
+            result_types: vec![],
+            attributes: format!("{}, {}", rmw_op, attr),
+        };
+        self.push_op(op);
+        res
+    }
+
     // ── Matmul-specific Triton builders ──────────────────────────────
 
     /// `%res = tt.make_range {start = <n> : i32, end = <m> : i32} : tensor<Nxi32>`
@@ -721,9 +762,89 @@ impl IRBuilder {
         self.build_binary_op("arith.divsi", lhs, rhs, ty)
     }
 
+    /// `%res = arith.remf %lhs, %rhs : <ty>`
+    pub fn build_remf(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.remf", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.remsi %lhs, %rhs : <ty>`
+    pub fn build_remsi(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.remsi", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.andi %lhs, %rhs : <ty>`
+    pub fn build_andi(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.andi", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.ori %lhs, %rhs : <ty>`
+    pub fn build_ori(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.ori", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.xori %lhs, %rhs : <ty>`
+    pub fn build_xori(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.xori", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.shli %lhs, %rhs : <ty>`
+    pub fn build_shli(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.shli", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.shrsi %lhs, %rhs : <ty>`
+    pub fn build_shrsi(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.shrsi", lhs, rhs, ty)
+    }
+
     /// `%res = arith.negf %val : <ty>`
     pub fn build_negf(&mut self, val: &str, ty: TritonType) -> String {
         self.build_unary_math_op("arith.negf", val, ty)
+    }
+
+    /// Cast between element types, selecting the appropriate MLIR op:
+    ///
+    /// - `arith.sitofp` — signed integer → float (i32 → f32, i32 → f16)
+    /// - `arith.fptosi` — float → signed integer (f32 → i32)
+    /// - `arith.truncf` — wider float → narrower float (f32 → f16)
+    /// - `arith.extf`   — narrower float → wider float (f16 → f32)
+    ///
+    /// The source type (`src_ty`) and target type (`target_ty`) may be
+    /// scalars or tensors; tensors preserve their shape.
+    pub fn build_cast(
+        &mut self,
+        val: &str,
+        src_ty: TritonType,
+        target_ty: TritonType,
+    ) -> (String, TritonType) {
+        let src_elem = src_ty.elem_type();
+        let target_elem = target_ty.elem_type();
+
+        let op_name = match (&src_elem, &target_elem) {
+            // int → float
+            (TritonType::I32 | TritonType::U32, TritonType::F32 | TritonType::F16) => "arith.sitofp",
+            // float → int
+            (TritonType::F32 | TritonType::F16, TritonType::I32 | TritonType::U32) => "arith.fptosi",
+            // f32 → f16 (truncate)
+            (TritonType::F32, TritonType::F16) => "arith.truncf",
+            // f16 → f32 (extend)
+            (TritonType::F16, TritonType::F32) => "arith.extf",
+            _ => panic!(
+                "unsupported cast: {} → {}",
+                src_ty, target_ty
+            ),
+        };
+
+        let res = self.symbols.next_ssa();
+        let op = MlirOperation {
+            result_ids: vec![res.clone()],
+            op_name: op_name.to_string(),
+            operands: vec![val.to_string()],
+            result_types: vec![],
+            attributes: format!(": {} to {}", src_ty, target_ty),
+        };
+        self.push_op(op);
+        (res, target_ty)
     }
 
     /// `%res = tt.broadcast %src : src_ty -> target_ty`

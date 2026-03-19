@@ -37,6 +37,7 @@ mod ffi {
             mlir_text: &str,
             num_warps: i32,
             num_stages: i32,
+            compute_capability: i32,
         ) -> Result<CompilationResult>;
     }
 }
@@ -54,6 +55,7 @@ pub fn compile_triton_mlir(
     mlir: &str,
     num_warps: i32,
     num_stages: i32,
+    compute_capability: i32,
 ) -> Result<CompilationResult, cxx::Exception> {
-    ffi::compile_triton_mlir(mlir, num_warps, num_stages)
+    ffi::compile_triton_mlir(mlir, num_warps, num_stages, compute_capability)
 }

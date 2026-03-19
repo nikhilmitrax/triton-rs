@@ -23,15 +23,17 @@ pub struct CacheKey {
     mlir: String,
     num_warps: i32,
     num_stages: i32,
+    compute_capability: i32,
 }
 
 impl CacheKey {
     /// Build a new cache key.
-    pub fn new(mlir: impl Into<String>, num_warps: i32, num_stages: i32) -> Self {
+    pub fn new(mlir: impl Into<String>, num_warps: i32, num_stages: i32, compute_capability: i32) -> Self {
         Self {
             mlir: mlir.into(),
             num_warps,
             num_stages,
+            compute_capability,
         }
     }
 }
@@ -107,8 +109,9 @@ pub fn compile_or_get(
     mlir: &str,
     num_warps: i32,
     num_stages: i32,
+    compute_capability: i32,
 ) -> Result<CachedCompilationResult, TritonCompileError> {
-    let key = CacheKey::new(mlir, num_warps, num_stages);
+    let key = CacheKey::new(mlir, num_warps, num_stages, compute_capability);
 
     // ── Fast path: read lock ──────────────────────────────────────────
     {
@@ -137,7 +140,7 @@ pub fn compile_or_get(
 
     // Catch panics from the FFI boundary.
     let ffi_result = std::panic::catch_unwind(|| {
-        crate::compile_triton_mlir(mlir, num_warps, num_stages)
+        crate::compile_triton_mlir(mlir, num_warps, num_stages, compute_capability)
     });
 
     let result = match ffi_result {
@@ -169,22 +172,22 @@ mod tests {
 
     #[test]
     fn cache_key_equality() {
-        let a = CacheKey::new("module {}", 4, 3);
-        let b = CacheKey::new("module {}", 4, 3);
+        let a = CacheKey::new("module {}", 4, 3, 75);
+        let b = CacheKey::new("module {}", 4, 3, 75);
         assert_eq!(a, b);
     }
 
     #[test]
     fn cache_key_inequality_mlir() {
-        let a = CacheKey::new("module { A }", 4, 3);
-        let b = CacheKey::new("module { B }", 4, 3);
+        let a = CacheKey::new("module { A }", 4, 3, 75);
+        let b = CacheKey::new("module { B }", 4, 3, 75);
         assert_ne!(a, b);
     }
 
     #[test]
     fn cache_key_inequality_warps() {
-        let a = CacheKey::new("module {}", 4, 3);
-        let b = CacheKey::new("module {}", 8, 3);
+        let a = CacheKey::new("module {}", 4, 3, 75);
+        let b = CacheKey::new("module {}", 8, 3, 75);
         assert_ne!(a, b);
     }
 

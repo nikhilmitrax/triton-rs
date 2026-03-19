@@ -1,11 +1,20 @@
 /// build.rs — Build triton-sys: compile the C++ bridge with cxx-build
 /// and link against LLVM, MLIR, Triton (object files), and CUDA.
 ///
-/// Required environment variables:
-///   LLVM_BUILD_DIR     — Path to LLVM/MLIR install (default: ~/llvm-triton)
-///   TRITON_INSTALL_DIR — Path to Triton install (default: ~/triton-install)
-///   TRITON_SRC_DIR     — Path to Triton source (default: ~/triton-src, needed for .o files)
-///   CUDA_HOME          — Path to CUDA toolkit
+/// ## Path Resolution
+///
+/// All paths can be overridden via environment variables. If not set,
+/// defaults point to the `vendor/` directory layout created by `just build-prereqs`.
+///
+/// | Env Var                        | Default                          | Description                    |
+/// |--------------------------------|----------------------------------|--------------------------------|
+/// | `TRITON_RS_LLVM_DIR`           | `<workspace>/vendor/llvm-install`| LLVM/MLIR install prefix       |
+/// | `TRITON_RS_TRITON_INSTALL_DIR` | `<workspace>/vendor/triton-install`| Triton cmake install prefix  |
+/// | `TRITON_RS_TRITON_BUILD_DIR`   | `<workspace>/vendor/triton/build`| Triton cmake build directory   |
+/// | `CUDA_HOME` / `CUDA_PATH`      | `/usr/local/cuda` or `/opt/cuda` | CUDA toolkit root              |
+///
+/// Legacy env vars (`LLVM_BUILD_DIR`, `TRITON_INSTALL_DIR`, `TRITON_SRC_DIR`) are
+/// also accepted as fallbacks for backward compatibility.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -17,47 +26,42 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     // ── Resolve paths ────────────────────────────────────────────────
-    let home = env::var("HOME").expect("HOME not set");
+    let llvm_dir = resolve_path(
+        &["TRITON_RS_LLVM_DIR", "LLVM_BUILD_DIR"],
+        workspace_dir.join("vendor/llvm-install"),
+    );
 
-    let llvm_dir = env::var("LLVM_BUILD_DIR")
-        .unwrap_or_else(|_| format!("{}/llvm-triton", home));
+    let triton_install = resolve_path(
+        &["TRITON_RS_TRITON_INSTALL_DIR", "TRITON_INSTALL_DIR"],
+        workspace_dir.join("vendor/triton-install"),
+    );
 
-    let triton_install = env::var("TRITON_INSTALL_DIR")
-        .unwrap_or_else(|_| format!("{}/triton-install", workspace_dir.display()));
+    // For the Triton build dir (contains .o files), check new env var first,
+    // then legacy TRITON_SRC_DIR + "/build", then default vendor path.
+    let triton_build = resolve_triton_build_dir(workspace_dir);
 
-    let triton_src = env::var("TRITON_SRC_DIR")
-        .unwrap_or_else(|_| format!("{}/triton-src", workspace_dir.display()));
-
-    let cuda_home = env::var("CUDA_HOME")
-        .or_else(|_| env::var("CUDA_PATH"))
-        .unwrap_or_else(|_| {
-            if Path::new("/usr/local/cuda").exists() {
-                "/usr/local/cuda".to_string()
-            } else if Path::new("/opt/cuda").exists() {
-                "/opt/cuda".to_string()
-            } else {
-                panic!("CUDA not found. Set CUDA_HOME.");
-            }
-        });
+    let cuda_home = resolve_cuda_home();
 
     let llvm_include = format!("{}/include", llvm_dir);
     let llvm_lib = format!("{}/lib", llvm_dir);
     let triton_include = format!("{}/include", triton_install);
-    let triton_build = format!("{}/build", triton_src);
 
-    // Verify paths exist
-    assert!(Path::new(&llvm_include).exists(),
-        "LLVM include dir not found: {}", llvm_include);
-    assert!(Path::new(&triton_include).exists(),
-        "Triton install include dir not found: {}", triton_include);
-    assert!(Path::new(&triton_build).exists(),
-        "Triton build dir not found: {}", triton_build);
+    // ── Validate paths ───────────────────────────────────────────────
+    validate_path(&llvm_include, "LLVM include",
+        "Run `just build-prereqs` or set TRITON_RS_LLVM_DIR");
+    validate_path(&triton_include, "Triton install include",
+        "Run `just build-prereqs` or set TRITON_RS_TRITON_INSTALL_DIR");
+    validate_path(&triton_build, "Triton build",
+        "Run `just build-prereqs` or set TRITON_RS_TRITON_BUILD_DIR");
+
+    // ── Resolve Triton source root (for third_party includes) ────────
+    // The build dir is typically <triton_src>/build, so the source root
+    // is one level up. If using a custom build dir, TRITON_RS_TRITON_SRC_DIR
+    // can be set explicitly.
+    let triton_src = resolve_triton_src_dir(workspace_dir, &triton_build);
 
     // ── Build C++ bridge via cxx-build ───────────────────────────────
     let mut build = cxx_build::bridge("src/lib.rs");
-
-    // Triton source tree has additional include dirs we need
-    let triton_third_party = format!("{}/third_party", triton_src);
 
     build
         .file("src/triton_bridge.cpp")
@@ -81,8 +85,6 @@ fn main() {
     build.compile("triton_bridge");
 
     // ── Collect Triton object files into static archives ─────────────
-    // Triton uses CMake OBJECT libraries, so we need the .o files from
-    // the build tree. We group them by library and create .a archives.
     let triton_obj_libs = [
         // Core Triton libraries
         ("TritonAnalysis", "lib/Analysis"),
@@ -105,12 +107,10 @@ fn main() {
         ("TritonInstrumentToLLVM", "lib/Conversion/TritonInstrumentToLLVM"),
     ];
 
-    // Third-party object libraries
     let third_party_obj_libs = [
         ("f2reduce", "third_party/f2reduce"),
     ];
 
-    // NVIDIA backend object libraries
     let nvidia_obj_libs = [
         ("TritonNVIDIAGPUToLLVM", "lib/TritonNVIDIAGPUToLLVM"),
         ("NVGPUToLLVM", "lib/NVGPUToLLVM"),
@@ -122,7 +122,6 @@ fn main() {
 
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
 
-    // Process core Triton libs
     for (lib_name, subdir) in &triton_obj_libs {
         let obj_dir = format!(
             "{}/{}/CMakeFiles/{}.dir",
@@ -131,7 +130,6 @@ fn main() {
         create_archive_from_objects(&ar, &out_dir, lib_name, &obj_dir);
     }
 
-    // Process third-party libs (f2reduce, etc.)
     for (lib_name, subdir) in &third_party_obj_libs {
         let obj_dir = format!(
             "{}/{}/CMakeFiles/{}.dir",
@@ -140,7 +138,6 @@ fn main() {
         create_archive_from_objects(&ar, &out_dir, lib_name, &obj_dir);
     }
 
-    // Process NVIDIA backend libs
     for (lib_name, subdir) in &nvidia_obj_libs {
         let obj_dir = format!(
             "{}/third_party/nvidia/{}/CMakeFiles/{}.dir",
@@ -154,7 +151,6 @@ fn main() {
     // ── Link: MLIR libraries ─────────────────────────────────────────
     println!("cargo:rustc-link-search=native={}", llvm_lib);
 
-    // Dynamically discover MLIR static libs
     let llvm_lib_path = Path::new(&llvm_lib);
     if let Ok(entries) = std::fs::read_dir(llvm_lib_path) {
         for entry in entries.flatten() {
@@ -194,7 +190,11 @@ fn main() {
             "profiledata", "debuginfodwarf", "object",
         ])
         .output()
-        .unwrap_or_else(|e| panic!("Failed to run llvm-config at {}: {}", llvm_config, e));
+        .unwrap_or_else(|e| panic!(
+            "Failed to run llvm-config at {}. \
+             Run `just build-prereqs` or set TRITON_RS_LLVM_DIR. Error: {}",
+            llvm_config, e
+        ));
 
     if !output.status.success() {
         panic!(
@@ -210,7 +210,6 @@ fn main() {
         }
     }
 
-    // Also get LLVM system libs
     let sys_output = Command::new(&llvm_config)
         .args(["--system-libs"])
         .output()
@@ -248,10 +247,103 @@ fn main() {
         "cargo:rerun-if-changed={}",
         manifest_dir.join("include/triton_bridge.h").display()
     );
+    println!("cargo:rerun-if-env-changed=TRITON_RS_LLVM_DIR");
+    println!("cargo:rerun-if-env-changed=TRITON_RS_TRITON_INSTALL_DIR");
+    println!("cargo:rerun-if-env-changed=TRITON_RS_TRITON_BUILD_DIR");
+    println!("cargo:rerun-if-env-changed=TRITON_RS_TRITON_SRC_DIR");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    // Legacy env vars
     println!("cargo:rerun-if-env-changed=LLVM_BUILD_DIR");
     println!("cargo:rerun-if-env-changed=TRITON_INSTALL_DIR");
     println!("cargo:rerun-if-env-changed=TRITON_SRC_DIR");
-    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+}
+
+// ── Helper functions ─────────────────────────────────────────────────
+
+/// Resolve a path from env vars (tried in order) with a default fallback.
+fn resolve_path(env_vars: &[&str], default: PathBuf) -> String {
+    for var in env_vars {
+        if let Ok(val) = env::var(var) {
+            let expanded = expand_tilde(&val);
+            println!("cargo:warning=Using {}={}", var, expanded);
+            return expanded;
+        }
+    }
+    default.display().to_string()
+}
+
+/// Resolve the Triton CMake build directory.
+fn resolve_triton_build_dir(workspace_dir: &Path) -> String {
+    // 1. New env var
+    if let Ok(val) = env::var("TRITON_RS_TRITON_BUILD_DIR") {
+        return expand_tilde(&val);
+    }
+    // 2. Legacy: TRITON_SRC_DIR + "/build"
+    if let Ok(val) = env::var("TRITON_SRC_DIR") {
+        return format!("{}/build", expand_tilde(&val));
+    }
+    // 3. Default
+    workspace_dir.join("vendor/triton/build").display().to_string()
+}
+
+/// Resolve the Triton source root (for third_party include paths).
+fn resolve_triton_src_dir(workspace_dir: &Path, triton_build: &str) -> String {
+    // 1. Explicit env var
+    if let Ok(val) = env::var("TRITON_RS_TRITON_SRC_DIR") {
+        return expand_tilde(&val);
+    }
+    // 2. Legacy env var
+    if let Ok(val) = env::var("TRITON_SRC_DIR") {
+        return expand_tilde(&val);
+    }
+    // 3. Infer: if build dir is <src>/build, src is one level up
+    let build_path = Path::new(triton_build);
+    if let Some(parent) = build_path.parent() {
+        if parent.join("third_party").exists() {
+            return parent.display().to_string();
+        }
+    }
+    // 4. Default
+    workspace_dir.join("vendor/triton").display().to_string()
+}
+
+/// Resolve CUDA home directory.
+fn resolve_cuda_home() -> String {
+    if let Ok(val) = env::var("CUDA_HOME") {
+        return expand_tilde(&val);
+    }
+    if let Ok(val) = env::var("CUDA_PATH") {
+        return expand_tilde(&val);
+    }
+    if Path::new("/usr/local/cuda").exists() {
+        return "/usr/local/cuda".to_string();
+    }
+    if Path::new("/opt/cuda").exists() {
+        return "/opt/cuda".to_string();
+    }
+    panic!(
+        "CUDA not found. Set CUDA_HOME to your CUDA toolkit directory.\n\
+         Common locations: /usr/local/cuda, /opt/cuda"
+    );
+}
+
+/// Validate that a path exists, panicking with a helpful message if not.
+fn validate_path(path: &str, description: &str, hint: &str) {
+    assert!(
+        Path::new(path).exists(),
+        "\n\n{} not found at: {}\n\n  → {}\n",
+        description, path, hint
+    );
+}
+
+/// Expand `~` to `$HOME` at the start of a path.
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return format!("{}/{}", home, rest);
+        }
+    }
+    path.to_string()
 }
 
 /// Collect all .cpp.o files from a CMake OBJECT library dir and archive them.

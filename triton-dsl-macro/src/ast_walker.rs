@@ -279,6 +279,34 @@ impl<'a> AstWalker<'a> {
             BinOp::Ne(_) => {
                 self.builder.build_cmpi("ne", &lhs_id, &rhs_id, result_ty)
             }
+            BinOp::Rem(_) => {
+                let r = if is_float {
+                    self.builder.build_remf(&lhs_id, &rhs_id, result_ty.clone())
+                } else {
+                    self.builder.build_remsi(&lhs_id, &rhs_id, result_ty.clone())
+                };
+                (r, result_ty)
+            }
+            BinOp::BitAnd(_) => {
+                let r = self.builder.build_andi(&lhs_id, &rhs_id, result_ty.clone());
+                (r, result_ty)
+            }
+            BinOp::BitOr(_) => {
+                let r = self.builder.build_ori(&lhs_id, &rhs_id, result_ty.clone());
+                (r, result_ty)
+            }
+            BinOp::BitXor(_) => {
+                let r = self.builder.build_xori(&lhs_id, &rhs_id, result_ty.clone());
+                (r, result_ty)
+            }
+            BinOp::Shl(_) => {
+                let r = self.builder.build_shli(&lhs_id, &rhs_id, result_ty.clone());
+                (r, result_ty)
+            }
+            BinOp::Shr(_) => {
+                let r = self.builder.build_shrsi(&lhs_id, &rhs_id, result_ty.clone());
+                (r, result_ty)
+            }
             _ => {
                 let op = &bin.op;
                 let op_str = quote!(#op).to_string();
@@ -443,6 +471,10 @@ impl<'a> AstWalker<'a> {
             self.walk_unary_math(call, "log")
         } else if func_str.contains("sqrt") {
             self.walk_unary_math(call, "sqrt")
+        } else if func_str.contains("atomic_add") {
+            self.walk_atomic(call, "add")
+        } else if func_str.contains("atomic_max") {
+            self.walk_atomic(call, "max")
         } else if func_str.contains("maximum") {
             self.walk_maximum(call)
         } else if func_str.contains("where") {
@@ -538,6 +570,65 @@ impl<'a> AstWalker<'a> {
 
         self.builder
             .build_store(&ptr_ssa, &val_ssa, mask.as_deref(), ptr_ty);
+    }
+
+    /// Handle `triton::atomic_add(ptr, val, mask)` or `triton::atomic_max(ptr, val, mask)`.
+    ///
+    /// Maps to `tt.atomic_rmw <op>, %ptr, %val, %mask`.
+    /// The `kind` argument is `"add"` or `"max"`.
+    fn walk_atomic(
+        &mut self,
+        call: &syn::ExprCall,
+        kind: &str,
+    ) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.len() < 2 {
+            return (
+                format!("/* atomic_{}: too few args */", kind),
+                TritonType::Void,
+            );
+        }
+
+        let (ptr_ssa, ptr_ty) = self.walk_expr(args[0]);
+        let (val_ssa, _val_ty) = self.walk_expr(args[1]);
+
+        // Optional mask (3rd arg)
+        let mask = if args.len() >= 3 {
+            let (mask_ssa, _mask_ty) = self.walk_expr(args[2]);
+            Some(mask_ssa)
+        } else {
+            None
+        };
+
+        // Derive the value type from the pointer type:
+        //   Tensor(shape, Ptr(elem)) → val_ty = Tensor(shape, elem)
+        //   Ptr(elem) → val_ty = elem
+        let val_ty = match &ptr_ty {
+            TritonType::Tensor(shape, inner) => {
+                let elem = inner.unwrap_ptr_elem();
+                TritonType::Tensor(shape.clone(), Box::new(elem))
+            }
+            TritonType::Ptr(inner) => *inner.clone(),
+            _ => TritonType::F32, // fallback
+        };
+
+        // Select the RMW operation name based on kind + float/int.
+        let is_float = val_ty.is_float_elem();
+        let rmw_op = match kind {
+            "add" => if is_float { "fadd" } else { "add" },
+            "max" => if is_float { "maximumf" } else { "maxsi" },
+            _ => "add",
+        };
+
+        let res = self.builder.build_atomic_rmw(
+            rmw_op,
+            &ptr_ssa,
+            &val_ssa,
+            mask.as_deref(),
+            ptr_ty,
+            val_ty.clone(),
+        );
+        (res, val_ty)
     }
 
     fn walk_generic_call(
@@ -844,6 +935,35 @@ impl<'a> AstWalker<'a> {
             "trans" => {
                 // trans() transposes a 2-D tensor → tt.trans with reversed dims.
                 self.builder.build_trans(&src_id, src_ty)
+            }
+            "cast" => {
+                // .cast::<T>() — extract the target element type from the turbofish.
+                let target_elem = method
+                    .turbofish
+                    .as_ref()
+                    .and_then(|tf| {
+                        tf.args.iter().find_map(|arg| {
+                            if let syn::GenericArgument::Type(inner_ty) = arg {
+                                Some(rust_type_to_triton(inner_ty))
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("cast requires a turbofish type parameter, e.g. .cast::<f16>()")
+                    });
+
+                // Build the full target type — if the source is a tensor,
+                // keep the shape and replace only the element type.
+                let target_ty = match &src_ty {
+                    TritonType::Tensor(shape, _) => {
+                        TritonType::Tensor(shape.clone(), Box::new(target_elem))
+                    }
+                    _ => target_elem,
+                };
+
+                self.builder.build_cast(&src_id, src_ty, target_ty)
             }
             _ => {
                 // Unknown method — pass through as a comment.

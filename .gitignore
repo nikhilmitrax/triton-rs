@@ -37,3 +37,12 @@ triton-sys/triton/
 
 # Environment
 .env
+
+# Internal notes
+.scratch/
+
+# Vendored build artifacts (LLVM/Triton installs)
+vendor/
+
+# Agent config
+.gemini/

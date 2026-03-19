@@ -14,11 +14,12 @@ struct CompilationResult;
 
 /// Compile Triton-dialect MLIR text to PTX assembly.
 ///
-/// @param mlir_text   MLIR module text containing Triton dialect ops.
-/// @param num_warps   Number of warps per block.
-/// @param num_stages  Number of software-pipelining stages.
-/// @return            CompilationResult with PTX, shared memory size, and kernel name.
-/// @throws            std::runtime_error on compilation failure.
-CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages);
+/// @param mlir_text            MLIR module text containing Triton dialect ops.
+/// @param num_warps            Number of warps per block.
+/// @param num_stages           Number of software-pipelining stages.
+/// @param compute_capability   GPU compute capability (e.g. 75, 80, 90).
+/// @return                     CompilationResult with PTX, shared memory size, and kernel name.
+/// @throws                     std::runtime_error on compilation failure.
+CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages, int32_t compute_capability);
 
 #endif // TRITON_BRIDGE_H

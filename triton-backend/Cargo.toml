@@ -7,5 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 triton-sys = { path = "../triton-sys" }
+cudarc = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

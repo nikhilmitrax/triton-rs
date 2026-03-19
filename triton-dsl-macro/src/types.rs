@@ -121,6 +121,38 @@ impl TritonType {
         }
     }
 
+    /// Compute the result type of a reduction along `axis`.
+    ///
+    /// Removes the dimension at `axis` from the tensor's shape:
+    /// - `tensor<64x32xf32>` axis 1 → `tensor<64xf32>`
+    /// - `tensor<64xf32>` axis 0 → `f32` (scalar)
+    ///
+    /// Returns `Err` if the type is not a tensor or if `axis` is out of range.
+    pub fn reduce_dim(&self, axis: usize) -> Result<TritonType, String> {
+        match self {
+            TritonType::Tensor(shape, elem) => {
+                if axis >= shape.len() {
+                    return Err(format!(
+                        "reduce_dim: axis {} out of range for shape {:?}",
+                        axis, shape
+                    ));
+                }
+                let mut new_shape = shape.clone();
+                new_shape.remove(axis);
+                if new_shape.is_empty() {
+                    // 1-D tensor reduced → scalar element type
+                    Ok(*elem.clone())
+                } else {
+                    Ok(TritonType::Tensor(new_shape, elem.clone()))
+                }
+            }
+            other => Err(format!(
+                "reduce_dim: expected Tensor, got {}",
+                other
+            )),
+        }
+    }
+
     /// Unwrap `Ptr(inner)` → `inner`. Returns `I32` fallback for non-ptrs.
     pub fn unwrap_ptr_elem(&self) -> TritonType {
         match self {
@@ -538,5 +570,42 @@ mod tests {
             t.to_i1_result(),
             TritonType::Tensor(vec![64], Box::new(TritonType::I1))
         );
+    }
+
+    // ── reduce_dim ──────────────────────────────────────────────────
+
+    #[test]
+    fn reduce_dim_2d_axis0() {
+        let t = TritonType::Tensor(vec![64, 32], Box::new(TritonType::F32));
+        assert_eq!(
+            t.reduce_dim(0).unwrap(),
+            TritonType::Tensor(vec![32], Box::new(TritonType::F32)),
+        );
+    }
+
+    #[test]
+    fn reduce_dim_2d_axis1() {
+        let t = TritonType::Tensor(vec![64, 32], Box::new(TritonType::F32));
+        assert_eq!(
+            t.reduce_dim(1).unwrap(),
+            TritonType::Tensor(vec![64], Box::new(TritonType::F32)),
+        );
+    }
+
+    #[test]
+    fn reduce_dim_1d_to_scalar() {
+        let t = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        assert_eq!(t.reduce_dim(0).unwrap(), TritonType::F32);
+    }
+
+    #[test]
+    fn reduce_dim_out_of_range() {
+        let t = TritonType::Tensor(vec![64, 32], Box::new(TritonType::F32));
+        assert!(t.reduce_dim(5).is_err());
+    }
+
+    #[test]
+    fn reduce_dim_not_tensor() {
+        assert!(TritonType::F32.reduce_dim(0).is_err());
     }
 }

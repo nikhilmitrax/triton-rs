@@ -353,6 +353,7 @@ dependencies = [
 name = "triton-backend"
 version = "0.1.0"
 dependencies = [
+ "cudarc",
  "thiserror",
  "tracing",
  "triton-sys",

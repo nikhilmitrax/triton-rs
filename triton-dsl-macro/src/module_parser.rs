@@ -289,10 +289,12 @@ pub fn generate_launcher_tokens(
             pub fn compile_ptx()
                 -> ::std::result::Result<::std::string::String, ::triton_backend::TritonCompileError>
             {
+                let cc = ::triton_backend::detect_compute_capability();
                 let result = ::triton_backend::compile_or_get(
                     Self::MLIR,
                     Self::NUM_WARPS,
                     Self::NUM_STAGES,
+                    cc,
                 )?;
                 ::std::result::Result::Ok(result.ptx)
             }
@@ -301,10 +303,12 @@ pub fn generate_launcher_tokens(
             pub fn get_shared_memory_size()
                 -> ::std::result::Result<u32, ::triton_backend::TritonCompileError>
             {
+                let cc = ::triton_backend::detect_compute_capability();
                 let result = ::triton_backend::compile_or_get(
                     Self::MLIR,
                     Self::NUM_WARPS,
                     Self::NUM_STAGES,
+                    cc,
                 )?;
                 ::std::result::Result::Ok(result.shared_mem_bytes)
             }
@@ -349,10 +353,12 @@ pub fn generate_launcher_tokens(
                 // Bring the PushKernelArg trait into scope so `builder.arg(...)` works.
                 use ::cudarc::driver::PushKernelArg as _;
                 // ── 1. Compile MLIR → PTX (cached) ──────────────────────────
+                let cc = ::triton_backend::detect_compute_capability();
                 let compiled = ::triton_backend::compile_or_get(
                     Self::MLIR,
                     Self::NUM_WARPS,
                     Self::NUM_STAGES,
+                    cc,
                 ).map_err(|_e| ::cudarc::driver::DriverError(
                     ::cudarc::driver::sys::cudaError_enum::CUDA_ERROR_UNKNOWN,
                 ))?;
