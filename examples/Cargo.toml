@@ -19,6 +19,14 @@ path = "src/matmul_bias.rs"
 name = "polynomial"
 path = "src/polynomial.rs"
 
+[[bin]]
+name = "math_ops"
+path = "src/math_ops.rs"
+
+[[bin]]
+name = "softmax"
+path = "src/softmax.rs"
+
 [dependencies]
 triton-core = { path = "../triton-core" }
 triton-dsl-macro = { path = "../triton-dsl-macro" }

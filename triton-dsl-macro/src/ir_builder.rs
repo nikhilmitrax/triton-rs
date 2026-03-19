@@ -627,6 +627,38 @@ impl IRBuilder {
         (res, result_ty)
     }
 
+    /// `%res = tt.trans %src {order = array<i32: 1, 0>} : src_ty -> transposed_ty`
+    ///
+    /// Transposes a 2-D tensor by reversing its dimensions.
+    /// `Tensor([M, N], elem)` → `Tensor([N, M], elem)`.
+    pub fn build_trans(
+        &mut self,
+        src: &str,
+        src_ty: TritonType,
+    ) -> (String, TritonType) {
+        let result_ty = match &src_ty {
+            TritonType::Tensor(shape, elem) => {
+                let mut rev = shape.clone();
+                rev.reverse();
+                TritonType::Tensor(rev, elem.clone())
+            }
+            other => other.clone(),
+        };
+        let res = self.symbols.next_ssa();
+        let op = MlirOperation {
+            result_ids: vec![res.clone()],
+            op_name: "tt.trans".to_string(),
+            operands: vec![],
+            result_types: vec![],
+            attributes: format!(
+                "{} {{order = array<i32: 1, 0>}} : {} -> {}",
+                src, src_ty, result_ty
+            ),
+        };
+        self.push_op(op);
+        (res, result_ty)
+    }
+
     /// `%res = tt.dot %a, %b, %c : a_ty * b_ty -> c_ty`
     pub fn build_dot(
         &mut self,
@@ -677,6 +709,21 @@ impl IRBuilder {
     /// `%res = arith.mulf %lhs, %rhs : <ty>`
     pub fn build_mulf(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
         self.build_binary_op("arith.mulf", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.divf %lhs, %rhs : <ty>`
+    pub fn build_divf(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.divf", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.divsi %lhs, %rhs : <ty>`
+    pub fn build_divsi(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        self.build_binary_op("arith.divsi", lhs, rhs, ty)
+    }
+
+    /// `%res = arith.negf %val : <ty>`
+    pub fn build_negf(&mut self, val: &str, ty: TritonType) -> String {
+        self.build_unary_math_op("arith.negf", val, ty)
     }
 
     /// `%res = tt.broadcast %src : src_ty -> target_ty`
@@ -744,6 +791,165 @@ impl IRBuilder {
         res.into_iter().next().unwrap_or_default()
     }
 
+    // ── Math dialect builders ─────────────────────────────────────────
+
+    /// `%res = math.exp %val : <ty>`
+    pub fn build_exp(&mut self, val: &str, ty: TritonType) -> String {
+        self.build_unary_math_op("math.exp", val, ty)
+    }
+
+    /// `%res = math.log %val : <ty>`
+    pub fn build_log(&mut self, val: &str, ty: TritonType) -> String {
+        self.build_unary_math_op("math.log", val, ty)
+    }
+
+    /// `%res = math.sqrt %val : <ty>`
+    pub fn build_sqrt(&mut self, val: &str, ty: TritonType) -> String {
+        self.build_unary_math_op("math.sqrt", val, ty)
+    }
+
+    /// `%res = arith.maximumf %lhs, %rhs : <ty>` (float) or
+    /// `%res = arith.maxsi %lhs, %rhs : <ty>` (integer).
+    ///
+    /// Dispatches based on the element type of the operands.
+    pub fn build_maximum(&mut self, lhs: &str, rhs: &str, ty: TritonType) -> String {
+        let op = if ty.is_float_elem() {
+            "arith.maximumf"
+        } else {
+            "arith.maxsi"
+        };
+        self.build_binary_op(op, lhs, rhs, ty)
+    }
+
+    // ── Select (where) builder ────────────────────────────────────────
+
+    /// `%res = arith.select %cond, %true_val, %false_val : <cond_ty>, <result_ty>`
+    ///
+    /// The condition must be `i1` or `tensor<…xi1>`. The true/false
+    /// operands (and the result) share `result_ty`.
+    ///
+    /// For tensor conditions, MLIR requires both the condition type and
+    /// result type in the type annotation. For scalar `i1` conditions,
+    /// only the result type is needed.
+    pub fn build_select(
+        &mut self,
+        condition_id: &str,
+        true_id: &str,
+        false_id: &str,
+        condition_ty: TritonType,
+        result_ty: TritonType,
+    ) -> String {
+        let res = self.symbols.next_ssa();
+
+        // For tensor conditions, MLIR syntax is:
+        //   arith.select %cond, %true, %false : tensor<Nxi1>, tensor<Nxf32>
+        // For scalar conditions:
+        //   arith.select %cond, %true, %false : f32
+        let type_list = match &condition_ty {
+            TritonType::Tensor(_, _) => vec![condition_ty, result_ty],
+            _ => vec![result_ty],
+        };
+
+        let op = MlirOperation {
+            result_ids: vec![res.clone()],
+            op_name: "arith.select".to_string(),
+            operands: vec![
+                condition_id.to_string(),
+                true_id.to_string(),
+                false_id.to_string(),
+            ],
+            result_types: type_list,
+            attributes: String::new(),
+        };
+        self.push_op(op);
+        res
+    }
+
+    // ── Reduce builder ───────────────────────────────────────────────
+
+    /// `tt.reduce` with a nested combination region.
+    ///
+    /// Emits MLIR of the form:
+    /// ```mlir
+    /// %res = tt.reduce %operand {axis = 1 : i32} : tensor<64x32xf32> -> tensor<64xf32> ({
+    /// ^bb0(%arg0: f32, %arg1: f32):
+    ///   %combined = arith.addf %arg0, %arg1 : f32
+    ///   tt.reduce.return %combined : f32
+    /// })
+    /// ```
+    ///
+    /// `reduce_op_type` is `"sum"` or `"max"`.
+    pub fn build_reduce(
+        &mut self,
+        operand_id: &str,
+        axis: i32,
+        reduce_op_type: &str,
+        operand_ty: TritonType,
+    ) -> String {
+        // ── 1. Compute the reduced type ─────────────────────────────
+        let result_ty = operand_ty
+            .reduce_dim(axis as usize)
+            .unwrap_or_else(|e| panic!("build_reduce: {}", e));
+
+        // ── 2. Determine the scalar element type & combination op ───
+        let elem_ty = operand_ty.elem_type();
+        let is_float = elem_ty.is_float_elem();
+
+        let combine_op = match reduce_op_type {
+            "sum" => if is_float { "arith.addf" } else { "arith.addi" },
+            "max" => if is_float { "arith.maximumf" } else { "arith.maxsi" },
+            other => panic!("build_reduce: unsupported reduce type '{}'", other),
+        };
+
+        // ── 3. Allocate SSA ids ─────────────────────────────────────
+        let res = self.symbols.next_ssa();
+        let bb_arg0 = self.symbols.next_ssa();
+        let bb_arg1 = self.symbols.next_ssa();
+        let combined = self.symbols.next_ssa();
+
+        // ── 4. Build pre-formatted MLIR string ──────────────────────
+        // tt.reduce requires MLIR generic assembly form (no custom parser).
+        // Format: "tt.reduce"(%operand) <{axis = N : i32}> ({
+        //   ^bb0(%a0: elem, %a1: elem):
+        //     %comb = arith.op %a0, %a1 : elem
+        //     tt.reduce.return %comb : elem
+        // }) : (src_ty) -> dst_ty
+        let mlir_str = format!(
+            "{res} = \"tt.reduce\"({operand}) <{{axis = {axis} : i32}}> ({{\n\
+             ^bb0({a0}: {elem}, {a1}: {elem}):\n\
+               {comb} = {op} {a0}, {a1} : {elem}\n\
+               tt.reduce.return {comb} : {elem}\n\
+             }}) : ({src_ty}) -> {dst_ty}",
+            res = res,
+            operand = operand_id,
+            axis = axis,
+            src_ty = operand_ty,
+            dst_ty = result_ty,
+            a0 = bb_arg0,
+            a1 = bb_arg1,
+            elem = elem_ty,
+            comb = combined,
+            op = combine_op,
+        );
+
+        // Push as a raw pre-formatted operation.
+        let op = MlirOperation {
+            result_ids: vec![],
+            op_name: mlir_str,
+            operands: vec![],
+            result_types: vec![],
+            attributes: String::new(),
+        };
+        self.push_op(op);
+
+        // ── 5. Register the result in the symbol table ──────────────
+        // We use the raw SSA id as both the variable name and the id.
+        self.symbols
+            .insert_var(&res, res.clone(), result_ty);
+
+        res
+    }
+
     // ── Generic / private helpers ────────────────────────────────────
 
     /// Build a binary operation with a single result type.
@@ -759,6 +965,27 @@ impl IRBuilder {
             result_ids: vec![res.clone()],
             op_name: op_name.to_string(),
             operands: vec![lhs.to_string(), rhs.to_string()],
+            result_types: vec![result_ty],
+            attributes: String::new(),
+        };
+        self.push_op(op);
+        res
+    }
+
+    /// Build a unary math operation with a single result type.
+    ///
+    /// Emits `%res = <op_name> %val : <ty>`.
+    fn build_unary_math_op(
+        &mut self,
+        op_name: &str,
+        val: &str,
+        result_ty: TritonType,
+    ) -> String {
+        let res = self.symbols.next_ssa();
+        let op = MlirOperation {
+            result_ids: vec![res.clone()],
+            op_name: op_name.to_string(),
+            operands: vec![val.to_string()],
             result_types: vec![result_ty],
             attributes: String::new(),
         };
@@ -1265,5 +1492,166 @@ module {
 }
 ";
         assert_eq!(b.finish(), expected);
+    }
+
+    // ── Math dialect / maximum tests ─────────────────────────────────
+
+    #[test]
+    fn builder_exp_emits_math_exp() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+        let tensor_ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let res = b.build_exp("%0", tensor_ty);
+        b.end_function(None);
+
+        let mlir = b.finish();
+        assert!(
+            mlir.contains(&format!("{} = math.exp %0 : tensor<64xf32>", res)),
+            "build_exp should emit math.exp with tensor type"
+        );
+    }
+
+    #[test]
+    fn builder_maximum_float_emits_maximumf() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+        let ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let res = b.build_maximum("%0", "%1", ty);
+        b.end_function(None);
+
+        let mlir = b.finish();
+        assert!(
+            mlir.contains(&format!("{} = arith.maximumf %0, %1 : tensor<64xf32>", res)),
+            "build_maximum with float should emit arith.maximumf"
+        );
+    }
+
+    #[test]
+    fn builder_maximum_int_emits_maxsi() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+        let ty = TritonType::Tensor(vec![64], Box::new(TritonType::I32));
+        let res = b.build_maximum("%0", "%1", ty);
+        b.end_function(None);
+
+        let mlir = b.finish();
+        assert!(
+            mlir.contains(&format!("{} = arith.maxsi %0, %1 : tensor<64xi32>", res)),
+            "build_maximum with int should emit arith.maxsi"
+        );
+    }
+
+    // ── Select (where) tests ─────────────────────────────────────────
+
+    #[test]
+    fn builder_select_emits_arith_select() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+        let cond_ty = TritonType::Tensor(vec![64], Box::new(TritonType::I1));
+        let result_ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let res = b.build_select("%cond", "%true", "%false", cond_ty, result_ty);
+        b.end_function(None);
+
+        let mlir = b.finish();
+        assert!(
+            mlir.contains(&format!(
+                "{} = arith.select %cond, %true, %false : tensor<64xi1>, tensor<64xf32>",
+                res
+            )),
+            "build_select should emit arith.select with condition and result types"
+        );
+    }
+
+    // ── Transpose tests ──────────────────────────────────────────────
+
+    #[test]
+    fn builder_trans_emits_tt_trans() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+        let src_ty = TritonType::Tensor(vec![64, 32], Box::new(TritonType::F32));
+        let (res, res_ty) = b.build_trans("%0", src_ty);
+        b.end_function(None);
+
+        // Result type should have reversed dimensions
+        assert_eq!(
+            res_ty,
+            TritonType::Tensor(vec![32, 64], Box::new(TritonType::F32)),
+            "transpose should flip [64, 32] to [32, 64]"
+        );
+
+        let mlir = b.finish();
+        assert!(
+            mlir.contains(&format!(
+                "{} = tt.trans %0 {{order = array<i32: 1, 0>}} : tensor<64x32xf32> -> tensor<32x64xf32>",
+                res
+            )),
+            "build_trans should emit tt.trans with correct shape reversal"
+        );
+    }
+
+    // ── Reduce builder tests ──────────────────────────────────────────
+
+    #[test]
+    fn builder_reduce_sum_float() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        // Create a dummy operand with a known type in the symbol table.
+        let tensor_ty = TritonType::Tensor(vec![64, 32], Box::new(TritonType::F32));
+        let (operand, _) = b.build_constant_dense("0.000000e+00", vec![64, 32], TritonType::F32);
+        // Re-register with known name so build_reduce can look it up.
+        b.symbols.insert_var(&operand, operand.clone(), tensor_ty.clone());
+
+        let res = b.build_reduce(&operand, 1, "sum", tensor_ty);
+        b.end_function(None);
+
+        // Verify the result type is registered correctly (before finish consumes self).
+        let var = b.symbols.lookup_var(&res);
+        assert!(var.is_some(), "reduce result should be in symbol table");
+        assert_eq!(
+            var.unwrap().ty,
+            TritonType::Tensor(vec![64], Box::new(TritonType::F32)),
+            "axis=1 reduction of [64,32] should yield [64]"
+        );
+
+        let mlir = b.finish();
+        eprintln!("--- reduce sum float MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("tt.reduce"), "should contain tt.reduce");
+        assert!(mlir.contains("axis = 1 : i32"), "should have axis attribute");
+        assert!(mlir.contains("arith.addf"), "sum on float should use arith.addf");
+        assert!(mlir.contains("^bb0("), "should have bb0 block label");
+        assert!(mlir.contains("tt.reduce.return"), "should have reduce.return");
+    }
+
+    #[test]
+    fn builder_reduce_max_int() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let tensor_ty = TritonType::Tensor(vec![64, 32], Box::new(TritonType::I32));
+        let (operand, _) = b.build_constant_dense("0", vec![64, 32], TritonType::I32);
+        b.symbols.insert_var(&operand, operand.clone(), tensor_ty.clone());
+
+        let res = b.build_reduce(&operand, 0, "max", tensor_ty);
+        b.end_function(None);
+
+        // Verify the result type (before finish consumes self).
+        let var = b.symbols.lookup_var(&res);
+        assert!(var.is_some());
+        assert_eq!(
+            var.unwrap().ty,
+            TritonType::Tensor(vec![32], Box::new(TritonType::I32)),
+            "axis=0 reduction of [64,32] should yield [32]"
+        );
+
+        let mlir = b.finish();
+        eprintln!("--- reduce max int MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("tt.reduce"), "should contain tt.reduce");
+        assert!(mlir.contains("axis = 0 : i32"), "should have axis=0 attribute");
+        assert!(mlir.contains("arith.maxsi"), "max on int should use arith.maxsi");
+        assert!(mlir.contains("^bb0("), "should have bb0 block label");
+        assert!(mlir.contains("tt.reduce.return"), "should have reduce.return");
     }
 }

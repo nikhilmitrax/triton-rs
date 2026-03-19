@@ -191,6 +191,12 @@ impl<'a> AstWalker<'a> {
             // ── For loops ────────────────────────────────────────────
             Expr::ForLoop(for_loop) => self.walk_for_loop(for_loop),
 
+            // ── Parenthesized expressions ((a * b)) ──────────────────
+            Expr::Paren(paren) => self.walk_expr(&paren.expr),
+
+            // ── Unary expressions (-x) ───────────────────────────────
+            Expr::Unary(unary) => self.walk_unary(unary),
+
             // ── Fallback ─────────────────────────────────────────────
             other => {
                 let s = quote!(#other).to_string();
@@ -244,6 +250,14 @@ impl<'a> AstWalker<'a> {
                     self.builder.build_mulf(&lhs_id, &rhs_id, result_ty.clone())
                 } else {
                     self.builder.build_muli(&lhs_id, &rhs_id, result_ty.clone())
+                };
+                (r, result_ty)
+            }
+            BinOp::Div(_) => {
+                let r = if is_float {
+                    self.builder.build_divf(&lhs_id, &rhs_id, result_ty.clone())
+                } else {
+                    self.builder.build_divsi(&lhs_id, &rhs_id, result_ty.clone())
                 };
                 (r, result_ty)
             }
@@ -423,6 +437,20 @@ impl<'a> AstWalker<'a> {
             // triton::range(start, end, step) — used in for loops but
             // also valid standalone as tt.make_range.
             self.walk_arange(call)
+        } else if func_str.contains("exp") {
+            self.walk_unary_math(call, "exp")
+        } else if func_str.contains("log") {
+            self.walk_unary_math(call, "log")
+        } else if func_str.contains("sqrt") {
+            self.walk_unary_math(call, "sqrt")
+        } else if func_str.contains("maximum") {
+            self.walk_maximum(call)
+        } else if func_str.contains("where") {
+            self.walk_where(call)
+        } else if func_str.contains("sum") {
+            self.walk_reduce(call, "sum")
+        } else if func_str.contains("max") {
+            self.walk_reduce(call, "max")
         } else {
             // Generic device function call.
             self.walk_generic_call(call, &func_str)
@@ -606,6 +634,178 @@ impl<'a> AstWalker<'a> {
         self.builder.build_dot(&a_id, &b_id, &c_id, a_ty, b_ty, c_ty)
     }
 
+    // ── Math intrinsic call handlers ──────────────────────────────────
+
+    /// Handle `triton::exp(x)`, `triton::log(x)`, `triton::sqrt(x)`.
+    ///
+    /// Walks the single argument, dispatches to the appropriate builder
+    /// method, and preserves the input type for the result.
+    fn walk_unary_math(&mut self, call: &syn::ExprCall, op: &str) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.is_empty() {
+            return (format!("/* {}: no args */", op), TritonType::Void);
+        }
+
+        let (val_id, val_ty) = self.walk_expr(args[0]);
+
+        let res = match op {
+            "exp" => self.builder.build_exp(&val_id, val_ty.clone()),
+            "log" => self.builder.build_log(&val_id, val_ty.clone()),
+            "sqrt" => self.builder.build_sqrt(&val_id, val_ty.clone()),
+            _ => format!("/* unknown math op: {} */", op),
+        };
+        (res, val_ty)
+    }
+
+    /// Handle `triton::maximum(a, b)` → `arith.maximumf` or `arith.maxsi`.
+    ///
+    /// Walks both arguments, coerces types if needed (splat/broadcast),
+    /// and dispatches to `build_maximum`.
+    fn walk_maximum(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.len() < 2 {
+            return ("/* maximum: too few args */".to_string(), TritonType::Void);
+        }
+
+        let (mut lhs_id, mut lhs_ty) = self.walk_expr(args[0]);
+        let (mut rhs_id, mut rhs_ty) = self.walk_expr(args[1]);
+
+        // Coerce types to match (handles scalar-tensor splat, broadcasting)
+        let result_ty = self.coerce_binary_operands(
+            &mut lhs_id, &mut lhs_ty,
+            &mut rhs_id, &mut rhs_ty,
+        );
+
+        let res = self.builder.build_maximum(&lhs_id, &rhs_id, result_ty.clone());
+        (res, result_ty)
+    }
+
+    /// Handle `triton::where_(cond, true_val, false_val)` → `arith.select`.
+    ///
+    /// - Validates the condition is `I1` or `Tensor(_, I1)`.
+    /// - Auto-splats if one of true_val/false_val is scalar and the other
+    ///   is tensor.
+    fn walk_where(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.len() < 3 {
+            return ("/* where: too few args */".to_string(), TritonType::Void);
+        }
+
+        let (cond_id, cond_ty) = self.walk_expr(args[0]);
+        let (mut true_id, mut true_ty) = self.walk_expr(args[1]);
+        let (mut false_id, mut false_ty) = self.walk_expr(args[2]);
+
+        // ── Validate condition type: must be i1 or tensor<…xi1> ──────
+        let is_i1 = match &cond_ty {
+            TritonType::I1 => true,
+            TritonType::Tensor(_, elem) => **elem == TritonType::I1,
+            _ => false,
+        };
+        if !is_i1 {
+            panic!(
+                "triton::where condition must be I1 or tensor<…xi1>, got: {}",
+                cond_ty
+            );
+        }
+
+        // ── Auto-splat: coerce scalar vs tensor ─────────────────────
+        let result_ty = self.coerce_binary_operands(
+            &mut true_id, &mut true_ty,
+            &mut false_id, &mut false_ty,
+        );
+
+        let res = self.builder.build_select(
+            &cond_id, &true_id, &false_id, cond_ty, result_ty.clone(),
+        );
+        (res, result_ty)
+    }
+
+    /// Handle unary expressions like `-x` or `-10000.0`.
+    ///
+    /// For negated literals, directly emits a negative constant.
+    /// For negated variables, emits `arith.negf` (float) or `0 - x` (int).
+    fn walk_unary(&mut self, unary: &syn::ExprUnary) -> (String, TritonType) {
+        match unary.op {
+            syn::UnOp::Neg(_) => {
+                // Special case: -literal → emit as a negative constant directly
+                if let Expr::Lit(expr_lit) = &*unary.expr {
+                    match &expr_lit.lit {
+                        Lit::Float(f) => {
+                            let neg_value = format!("-{}", f.base10_digits());
+                            let res = self.builder.build_constant(&neg_value, TritonType::F32);
+                            return (res, TritonType::F32);
+                        }
+                        Lit::Int(i) => {
+                            let neg_value = format!("-{}", i.base10_digits());
+                            let res = self.builder.build_constant(&neg_value, TritonType::I32);
+                            return (res, TritonType::I32);
+                        }
+                        _ => {}
+                    }
+                }
+
+                // General case: walk the inner expression, then negate
+                let (val_id, val_ty) = self.walk_expr(&unary.expr);
+                if val_ty.is_float_elem() {
+                    let res = self.builder.build_negf(&val_id, val_ty.clone());
+                    (res, val_ty)
+                } else {
+                    // Integer negation: 0 - x
+                    let zero = self.builder.build_constant("0", TritonType::I32);
+                    let res = self.builder.build_subi(&zero, &val_id, val_ty.clone());
+                    (res, val_ty)
+                }
+            }
+            _ => {
+                let s = quote!(#unary).to_string();
+                (format!("/* unsupported unary: {} */", s), TritonType::Void)
+            }
+        }
+    }
+
+    /// Handle `triton::sum(tensor, axis)` or `triton::max(tensor, axis)` → `tt.reduce`.
+    ///
+    /// Walks the tensor argument, resolves the axis as a compile-time
+    /// integer (literal or constant), and emits a `tt.reduce` region.
+    fn walk_reduce(
+        &mut self,
+        call: &syn::ExprCall,
+        reduce_type: &str,
+    ) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.len() < 2 {
+            return (
+                format!("/* {}: too few args */", reduce_type),
+                TritonType::Void,
+            );
+        }
+
+        // Walk the tensor operand.
+        let (operand_id, operand_ty) = self.walk_expr(args[0]);
+
+        // Resolve axis as a compile-time integer literal or constant.
+        let axis = self
+            .resolve_int_expr(args[1])
+            .unwrap_or_else(|| {
+                panic!(
+                    "triton::{}: axis must be a compile-time integer literal or constant",
+                    reduce_type
+                )
+            });
+
+        let res = self.builder.build_reduce(&operand_id, axis, reduce_type, operand_ty);
+
+        // Look up the result type that build_reduce registered.
+        let result_ty = self
+            .builder
+            .symbols
+            .lookup_var(&res)
+            .map(|v| v.ty.clone())
+            .unwrap_or(TritonType::Void);
+
+        (res, result_ty)
+    }
+
     // ── Method call handling ──────────────────────────────────────────
 
     /// Handle method calls like `expr.expand_dims(axis)` and `expr.splat()`.
@@ -640,6 +840,10 @@ impl<'a> AstWalker<'a> {
                 };
 
                 self.builder.build_splat(&src_id, src_ty, shape)
+            }
+            "trans" => {
+                // trans() transposes a 2-D tensor → tt.trans with reversed dims.
+                self.builder.build_trans(&src_id, src_ty)
             }
             _ => {
                 // Unknown method — pass through as a comment.
@@ -1839,6 +2043,481 @@ mod tests {
         assert!(
             mlir.contains("tt.func public @add_vectors_safe"),
             "should be a public kernel function"
+        );
+    }
+
+    // ── Math dialect integration tests ─────────────────────────────────
+
+    #[test]
+    fn walk_exp_call() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(ptr: &Tensor) {
+                    let pid = triton::program_id(0);
+                    let offset = triton::arange(0, 64);
+                    let val = triton::load(ptr + offset);
+                    let result = triton::exp(val);
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- exp MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("math.exp"), "triton::exp should emit math.exp");
+        assert!(
+            mlir.contains("tensor<64xf32>"),
+            "exp result should preserve tensor type"
+        );
+    }
+
+    #[test]
+    fn walk_maximum_call() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn() {
+                let a = triton::zeros(64, 64);
+                let b = triton::zeros(64, 64);
+                let result = triton::maximum(a, b);
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, false);
+        }
+
+        // Verify type propagation: result should be tensor<64x64xf32>
+        let var = builder.symbols.lookup_var("result");
+        assert!(var.is_some(), "result should be in scope");
+        let var = var.unwrap();
+        assert_eq!(
+            var.ty,
+            TritonType::Tensor(vec![64, 64], Box::new(TritonType::F32)),
+            "maximum result should preserve tensor<64x64xf32> type"
+        );
+
+        let mlir = builder.finish();
+        eprintln!("--- maximum MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("arith.maximumf"),
+            "triton::maximum with f32 should emit arith.maximumf"
+        );
+    }
+
+    // ── Comprehensive math ops integration tests ──────────────────────
+
+    /// Exercises `exp`, `log`, `sqrt`, and `maximum` in a softmax-style kernel
+    /// and verifies: correct MLIR op names, type preservation, and
+    /// consistent SSA structure.
+    #[test]
+    fn walk_softmax_pattern() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn softmax_kernel(
+                    input: &Tensor<f32>,
+                    output: &mut Tensor<f32>,
+                    N: i32
+                ) {
+                    let pid = triton::program_id(0);
+                    let offsets = pid * 64 + triton::arange(0, 64);
+                    let mask = offsets < N;
+
+                    let x = triton::load(input + offsets, mask);
+
+                    // Softmax step 1: find max for numerical stability
+                    // Use a scalar 0.0 — auto-splatted to tensor<64xf32>
+                    let x_max = triton::maximum(x, 0.0);
+
+                    // Softmax step 2: exp(x - x_max)
+                    let x_shifted = x - x_max;
+                    let exp_x = triton::exp(x_shifted);
+
+                    // Softmax step 3: log of sum (for log-softmax)
+                    let log_sum = triton::log(exp_x);
+
+                    // Softmax step 4: sqrt for normalization (illustrative)
+                    let norm = triton::sqrt(exp_x);
+
+                    triton::store(output + offsets, norm, mask);
+                }
+            },
+            true,
+        );
+
+        eprintln!("═══ Softmax Pattern MLIR ═══\n{}", mlir);
+
+        // ── Structural assertions ────────────────────────────────────
+        assert!(mlir.contains("tt.func public @softmax_kernel"),
+            "should be a public kernel");
+
+        // ── Math dialect ops ─────────────────────────────────────────
+        assert!(mlir.contains("math.exp"),
+            "triton::exp should emit math.exp");
+        assert!(mlir.contains("math.log"),
+            "triton::log should emit math.log");
+        assert!(mlir.contains("math.sqrt"),
+            "triton::sqrt should emit math.sqrt");
+
+        // ── Arith maximum ────────────────────────────────────────────
+        assert!(mlir.contains("arith.maximumf"),
+            "triton::maximum with f32 should emit arith.maximumf");
+
+        // ── Type consistency: math ops should operate on f32 tensors ─
+        assert!(mlir.contains("tensor<64xf32>"),
+            "math ops should operate on tensor<64xf32>");
+
+        // ── Subtraction for numerical stability ──────────────────────
+        assert!(mlir.contains("arith.subf"),
+            "x - x_max should emit arith.subf");
+
+        // ── Memory ops present ───────────────────────────────────────
+        assert!(mlir.contains("tt.load"), "should have tt.load");
+        assert!(mlir.contains("tt.store"), "should have tt.store");
+        assert!(mlir.contains("tt.return"), "should have tt.return");
+    }
+
+    /// Exercises `exp`, `maximum`, and `sqrt` in a Swish activation kernel.
+    /// Verifies that the ops chain correctly and types propagate through
+    /// the symbol table.
+    #[test]
+    fn walk_swish_pattern() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn swish_kernel(
+                input: &Tensor<f32>,
+                output: &mut Tensor<f32>,
+                N: i32
+            ) {
+                let pid = triton::program_id(0);
+                let offsets = pid * 64 + triton::arange(0, 64);
+                let mask = offsets < N;
+
+                let x = triton::load(input + offsets, mask);
+
+                // exp(x) for sigmoid approximation
+                let exp_x = triton::exp(x);
+
+                // max(exp_x, 0.0) — clamping via scalar splat
+                let clamped = triton::maximum(exp_x, 0.0);
+
+                // sqrt for a normalization factor
+                let root = triton::sqrt(clamped);
+
+                triton::store(output + offsets, root, mask);
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, true);
+        }
+
+        // ── Type propagation checks via symbol table ─────────────────
+        let exp_x = builder.symbols.lookup_var("exp_x").expect("exp_x should exist");
+        assert_eq!(
+            exp_x.ty,
+            TritonType::Tensor(vec![64], Box::new(TritonType::F32)),
+            "exp(x) should preserve tensor<64xf32>"
+        );
+
+        let clamped = builder.symbols.lookup_var("clamped").expect("clamped should exist");
+        assert_eq!(
+            clamped.ty,
+            TritonType::Tensor(vec![64], Box::new(TritonType::F32)),
+            "maximum should preserve tensor<64xf32>"
+        );
+
+        let root = builder.symbols.lookup_var("root").expect("root should exist");
+        assert_eq!(
+            root.ty,
+            TritonType::Tensor(vec![64], Box::new(TritonType::F32)),
+            "sqrt should preserve tensor<64xf32>"
+        );
+
+        let mlir = builder.finish();
+        eprintln!("═══ Swish Pattern MLIR ═══\n{}", mlir);
+
+        // Verify all three math ops appear in correct order
+        let exp_pos = mlir.find("math.exp").expect("should contain math.exp");
+        let max_pos = mlir.find("arith.maximumf").expect("should contain arith.maximumf");
+        let sqrt_pos = mlir.find("math.sqrt").expect("should contain math.sqrt");
+
+        assert!(exp_pos < max_pos, "exp should come before maximum");
+        assert!(max_pos < sqrt_pos, "maximum should come before sqrt");
+    }
+
+    // ── triton::where (select) tests ──────────────────────────────────
+
+    /// `let relu = triton::where_(val > 0.0, val, 0.0);`
+    ///
+    /// Should emit:
+    /// - `arith.cmpi sgt` (comparison)
+    /// - `arith.constant 0.0` via `tt.splat` (scalar → tensor)
+    /// - `arith.select` (the where itself)
+    #[test]
+    fn walk_where_relu_pattern() {
+        let mut constants = HashMap::new();
+        constants.insert(
+            "BLOCK_SIZE".to_string(),
+            Lit::Int(syn::LitInt::new("64", proc_macro2::Span::call_site())),
+        );
+
+        let mlir = walk_and_finish_with_constants(
+            quote::quote! {
+                fn relu_kernel(x: &Tensor<f32>, out: &mut Tensor<f32>, N: i32) {
+                    let pid = triton::program_id(0);
+                    let offsets = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
+                    let mask = offsets < N;
+                    let val = triton::load(x + offsets, mask);
+
+                    let relu = triton::where_(val > 0.0, val, 0.0);
+
+                    triton::store(out + offsets, relu, mask);
+                }
+            },
+            true,
+            constants,
+        );
+
+        eprintln!("═══ ReLU where MLIR ═══\n{}", mlir);
+
+        // Comparison: val > 0.0 → arith.cmpi sgt
+        assert!(
+            mlir.contains("arith.cmpi sgt,"),
+            "val > 0.0 should emit arith.cmpi sgt"
+        );
+
+        // Scalar 0.0 splatted to tensor
+        assert!(
+            mlir.contains("arith.constant 0.0"),
+            "0.0 literal should emit arith.constant"
+        );
+        assert!(
+            mlir.contains("tt.splat"),
+            "scalar 0.0 should be splatted to match tensor shape"
+        );
+
+        // The select itself
+        assert!(
+            mlir.contains("arith.select"),
+            "triton::where_ should emit arith.select"
+        );
+    }
+
+    #[test]
+    fn walk_where_preserves_tensor_type() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn() {
+                let a = triton::zeros(64, 64);
+                let b = triton::zeros(64, 64);
+                // Create a mask from a comparison (tensor<64x64xi1>)
+                let mask = a > 0;
+                let result = triton::where_(mask, a, b);
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, false);
+        }
+
+        let var = builder.symbols.lookup_var("result");
+        assert!(var.is_some(), "result should be in the symbol table");
+        let var = var.unwrap();
+        assert_eq!(
+            var.ty,
+            TritonType::Tensor(vec![64, 64], Box::new(TritonType::F32)),
+            "where result should preserve tensor<64x64xf32> type"
+        );
+
+        let mlir = builder.finish();
+        assert!(
+            mlir.contains("arith.select"),
+            "should emit arith.select for triton::where_"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "triton::where condition must be I1")]
+    fn walk_where_panics_on_non_i1_condition() {
+        walk_and_finish(
+            quote::quote! {
+                fn test_fn(x: i32) {
+                    let a = 1;
+                    let b = 2;
+                    // x is i32, not i1 → should panic
+                    let result = triton::where_(x, a, b);
+                }
+            },
+            false,
+        );
+    }
+
+    // ── triton::trans (transpose) tests ────────────────────────────────
+
+    #[test]
+    fn walk_trans_flips_shape() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn() {
+                let a = triton::zeros(64, 32);
+                let transposed = a.trans();
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, false);
+        }
+
+        // Symbol table should reflect the flipped shape.
+        let var = builder.symbols.lookup_var("transposed");
+        assert!(var.is_some(), "transposed should be in the symbol table");
+        let var = var.unwrap();
+        assert_eq!(
+            var.ty,
+            TritonType::Tensor(vec![32, 64], Box::new(TritonType::F32)),
+            "trans() should flip [64, 32] to [32, 64]"
+        );
+
+        let mlir = builder.finish();
+        eprintln!("--- trans MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("tt.trans"),
+            "a.trans() should emit tt.trans"
+        );
+        assert!(
+            mlir.contains("tensor<64x32xf32> -> tensor<32x64xf32>"),
+            "tt.trans should show source -> transposed type"
+        );
+    }
+
+    #[test]
+    fn walk_dot_with_transposed_operand() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let a = triton::zeros(32, 64);
+                    let b_raw = triton::zeros(32, 64);
+                    let b = b_raw.trans();
+                    let c = triton::zeros(32, 32);
+                    let result = triton::dot(a, b, c);
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- dot with trans MLIR ---\n{}", mlir);
+
+        // tt.trans should appear before tt.dot
+        let trans_pos = mlir.find("tt.trans").expect("should contain tt.trans");
+        let dot_pos = mlir.find("tt.dot").expect("should contain tt.dot");
+        assert!(trans_pos < dot_pos, "trans should come before dot");
+
+        // The dot signature should reference the transposed type
+        assert!(
+            mlir.contains("tensor<64x32xf32>"),
+            "transposed b should have tensor<64x32xf32> type in dot"
+        );
+    }
+
+    // ── Reduce (sum / max) tests ──────────────────────────────────────
+
+    #[test]
+    fn walk_reduce_sum_2d() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn() {
+                let matrix = triton::zeros(64, 32);
+                let row_sums = triton::sum(matrix, 1);
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, false);
+        }
+
+        // Check that the result has the correct reduced type.
+        let var = builder.symbols.lookup_var("row_sums");
+        assert!(var.is_some(), "row_sums should be in the symbol table");
+        let var = var.unwrap();
+        assert_eq!(
+            var.ty,
+            TritonType::Tensor(vec![64], Box::new(TritonType::F32)),
+            "sum(matrix, 1) should drop axis 1: tensor<64x32xf32> -> tensor<64xf32>"
+        );
+
+        let mlir = builder.finish();
+        eprintln!("--- reduce sum 2D MLIR ---\n{}", mlir);
+
+        // Structural checks on the emitted MLIR.
+        assert!(mlir.contains("tt.reduce"), "should contain tt.reduce");
+        assert!(mlir.contains("axis = 1 : i32"), "should have axis=1");
+        assert!(
+            mlir.contains("(tensor<64x32xf32>) -> tensor<64xf32>"),
+            "should show correct type transformation"
+        );
+        assert!(mlir.contains("^bb0("), "should have bb0 block");
+        assert!(mlir.contains("arith.addf"), "sum on float should use arith.addf");
+        assert!(mlir.contains("tt.reduce.return"), "should have tt.reduce.return");
+    }
+
+    #[test]
+    fn walk_reduce_max_2d() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn() {
+                    let matrix = triton::zeros::<i32>(64, 32);
+                    let col_maxes = triton::max(matrix, 0);
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- reduce max 2D MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("tt.reduce"), "should contain tt.reduce");
+        assert!(mlir.contains("axis = 0 : i32"), "should have axis=0");
+        assert!(mlir.contains("arith.maxsi"), "max on int should use arith.maxsi");
+        assert!(mlir.contains("tt.reduce.return"), "should have tt.reduce.return");
+    }
+
+    #[test]
+    fn walk_reduce_sum_1d_to_scalar() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_fn() {
+                let vec = triton::zeros(64, 1);
+                let total = triton::sum(vec, 0);
+            }
+        })
+        .unwrap();
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, false);
+        }
+
+        // Reducing a 2D tensor<64x1> along axis 0 gives tensor<1>.
+        // But reducing a 1D tensor<64> along axis 0 gives scalar.
+        // Here we test with zeros(64, 1) -> tensor<64x1xf32>, axis 0 -> tensor<1xf32>.
+        let var = builder.symbols.lookup_var("total");
+        assert!(var.is_some(), "total should be in the symbol table");
+        let var = var.unwrap();
+        assert_eq!(
+            var.ty,
+            TritonType::Tensor(vec![1], Box::new(TritonType::F32)),
+            "sum(tensor<64x1xf32>, 0) should give tensor<1xf32>"
         );
     }
 }

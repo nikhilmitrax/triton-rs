@@ -5,7 +5,7 @@
 //! while the `#[triton_kernel]` proc-macro inspects the AST.
 
 use std::marker::PhantomData;
-use std::ops::{Add, Mul, Sub};
+use std::ops::{Add, Div, Mul, Sub};
 
 // ── Placeholder f16 type ─────────────────────────────────────────────
 
@@ -38,6 +38,19 @@ impl<T> Tensor<T> {
 
     /// Dummy splat — broadcasts to a tensor of the given size.
     pub fn splat(&self, _size: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy trans — transposes the tensor (reverses dimension order).
+    ///
+    /// Maps to `tt.trans` in MLIR.
+    pub fn trans(&self) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+}
+
+impl<T> Default for Tensor<T> {
+    fn default() -> Self {
         Tensor(PhantomData)
     }
 }
@@ -146,6 +159,12 @@ impl<T> Sub for Tensor<T> {
     fn sub(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
 }
 
+// Tensor<T> / Tensor<T> → Tensor<T>
+impl<T> Div for Tensor<T> {
+    type Output = Tensor<T>;
+    fn div(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+}
+
 // ── Comparison ops (for mask generation) ─────────────────────────────
 
 // Tensor<T> < i32  (and other comparisons)
@@ -213,5 +232,55 @@ pub mod triton {
     /// Dummy range iterator for `for k in triton::range(start, end, step)`.
     pub fn range(_start: i32, _end: i32, _step: i32) -> std::ops::Range<i32> {
         0..0
+    }
+
+    /// Dummy exp: element-wise exponential.
+    pub fn exp<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy log: element-wise natural logarithm.
+    pub fn log<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy sqrt: element-wise square root.
+    pub fn sqrt<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy maximum: element-wise maximum of two tensors.
+    pub fn maximum<T>(_a: Tensor<T>, _b: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy where: element-wise selection based on a condition mask.
+    ///
+    /// Named `where_` because `where` is a Rust keyword. The proc-macro
+    /// matches on the AST string `"where"` regardless of the trailing `_`.
+    ///
+    /// Maps to `arith.select` in MLIR.
+    ///
+    /// Uses separate type params `T` and `U` so that the true branch
+    /// can be `Tensor<f32>` while the false branch is a scalar `f32`
+    /// literal — the walker auto-splats at the MLIR level.
+    pub fn where_<T, U>(_condition: bool, _true_val: T, _false_val: U) -> T {
+        unreachable!("triton::where_ is a DSL placeholder; it should never be called at runtime")
+    }
+
+    /// Dummy sum: reduces a tensor along the given axis by summation.
+    ///
+    /// Maps to `tt.reduce` with `arith.addf` (float) or `arith.addi` (int)
+    /// as the combination operation in MLIR.
+    pub fn sum<T>(_tensor: &Tensor<T>, _axis: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy max: reduces a tensor along the given axis by taking the maximum.
+    ///
+    /// Maps to `tt.reduce` with `arith.maximumf` (float) or `arith.maxsi` (int)
+    /// as the combination operation in MLIR.
+    pub fn max<T>(_tensor: &Tensor<T>, _axis: i32) -> Tensor<T> {
+        Tensor(PhantomData)
     }
 }
