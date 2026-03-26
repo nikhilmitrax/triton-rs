@@ -293,6 +293,35 @@ pub mod triton {
         Tensor(PhantomData)
     }
 
+    /// Dummy sin: element-wise sine.
+    pub fn sin<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy cos: element-wise cosine.
+    pub fn cos<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy tanh: element-wise hyperbolic tangent.
+    pub fn tanh<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy relu: element-wise rectified linear unit.
+    ///
+    /// Expanded by the proc-macro to `maximum(x, 0.0)`.
+    pub fn relu<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy sigmoid: element-wise sigmoid activation.
+    ///
+    /// Expanded by the proc-macro to `1.0 / (1.0 + exp(-x))`.
+    pub fn sigmoid<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
     /// Dummy maximum: element-wise maximum of two tensors.
     pub fn maximum<T>(_a: Tensor<T>, _b: Tensor<T>) -> Tensor<T> {
         Tensor(PhantomData)

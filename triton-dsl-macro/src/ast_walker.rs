@@ -465,6 +465,14 @@ impl<'a> AstWalker<'a> {
             // triton::range(start, end, step) — used in for loops but
             // also valid standalone as tt.make_range.
             self.walk_arange(call)
+        } else if func_str.contains("sigmoid") {
+            self.walk_sigmoid(call)
+        } else if func_str.contains("sin") {
+            self.walk_unary_math(call, "sin")
+        } else if func_str.contains("cos") {
+            self.walk_unary_math(call, "cos")
+        } else if func_str.contains("tanh") {
+            self.walk_unary_math(call, "tanh")
         } else if func_str.contains("exp") {
             self.walk_unary_math(call, "exp")
         } else if func_str.contains("log") {
@@ -477,6 +485,8 @@ impl<'a> AstWalker<'a> {
             self.walk_atomic(call, "max")
         } else if func_str.contains("maximum") {
             self.walk_maximum(call)
+        } else if func_str.contains("relu") {
+            self.walk_relu(call)
         } else if func_str.contains("where") {
             self.walk_where(call)
         } else if func_str.contains("sum") {
@@ -743,6 +753,9 @@ impl<'a> AstWalker<'a> {
             "exp" => self.builder.build_exp(&val_id, val_ty.clone()),
             "log" => self.builder.build_log(&val_id, val_ty.clone()),
             "sqrt" => self.builder.build_sqrt(&val_id, val_ty.clone()),
+            "sin" => self.builder.build_sin(&val_id, val_ty.clone()),
+            "cos" => self.builder.build_cos(&val_id, val_ty.clone()),
+            "tanh" => self.builder.build_tanh(&val_id, val_ty.clone()),
             _ => format!("/* unknown math op: {} */", op),
         };
         (res, val_ty)
@@ -769,6 +782,30 @@ impl<'a> AstWalker<'a> {
 
         let res = self.builder.build_maximum(&lhs_id, &rhs_id, result_ty.clone());
         (res, result_ty)
+    }
+
+    /// Handle `triton::relu(x)` → inline expansion to `maximum(x, 0.0)`.
+    fn walk_relu(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.is_empty() {
+            return ("/* relu: no args */".to_string(), TritonType::Void);
+        }
+
+        let (val_id, val_ty) = self.walk_expr(args[0]);
+        let res = self.builder.build_relu(&val_id, val_ty.clone());
+        (res, val_ty)
+    }
+
+    /// Handle `triton::sigmoid(x)` → inline expansion to `1.0 / (1.0 + exp(-x))`.
+    fn walk_sigmoid(&mut self, call: &syn::ExprCall) -> (String, TritonType) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        if args.is_empty() {
+            return ("/* sigmoid: no args */".to_string(), TritonType::Void);
+        }
+
+        let (val_id, val_ty) = self.walk_expr(args[0]);
+        let res = self.builder.build_sigmoid(&val_id, val_ty.clone());
+        (res, val_ty)
     }
 
     /// Handle `triton::where_(cond, true_val, false_val)` → `arith.select`.
@@ -2638,6 +2675,161 @@ mod tests {
             var.ty,
             TritonType::Tensor(vec![1], Box::new(TritonType::F32)),
             "sum(tensor<64x1xf32>, 0) should give tensor<1xf32>"
+        );
+    }
+
+    // ── Bitwise & modulo operators ───────────────────────────────────
+
+    #[test]
+    fn walk_bitwise_and_or_xor_combined() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_fn(a: i32, b: i32, c: i32, d: i32) {
+                    let mask = (a & b) | (c ^ d);
+                }
+            },
+            false,
+        );
+
+        eprintln!("--- Bitwise combined MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("arith.andi"),
+            "a & b should emit arith.andi"
+        );
+        assert!(
+            mlir.contains("arith.xori"),
+            "c ^ d should emit arith.xori"
+        );
+        assert!(
+            mlir.contains("arith.ori"),
+            "(a & b) | (c ^ d) should emit arith.ori"
+        );
+    }
+
+    // ── Cast integration tests ────────────────────────────────────────
+
+    #[test]
+    fn walk_cast_i32_to_f32_emits_sitofp() {
+        let func: syn::ItemFn = syn::parse2(quote::quote! {
+            fn test_cast(x: &Tensor<i32>) {
+                let offsets = triton::arange(0, 64);
+                let int_tensor = triton::load(x + offsets);
+                let float_tensor = int_tensor.cast::<f32>();
+            }
+        })
+        .expect("failed to parse cast test function");
+
+        let mut builder = IRBuilder::new();
+        {
+            let mut walker = AstWalker::new(&mut builder, HashMap::new());
+            walker.walk_fn(&func, true);
+        }
+
+        // Verify symbol table: float_tensor should be tensor<64xf32>.
+        let var = builder.symbols.lookup_var("float_tensor");
+        assert!(var.is_some(), "float_tensor should be in the symbol table");
+        assert_eq!(
+            var.unwrap().ty,
+            TritonType::Tensor(vec![64], Box::new(TritonType::F32)),
+            "cast::<f32>() should produce tensor<64xf32>"
+        );
+
+        let mlir = builder.finish();
+        eprintln!("--- cast i32→f32 MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("arith.sitofp"),
+            "cast::<f32>() on i32 tensor should emit arith.sitofp, got:\n{}",
+            mlir
+        );
+    }
+
+    // ── Composite activation integration tests ────────────────────────
+
+    #[test]
+    fn walk_sigmoid_emits_negf_exp_addf_divf() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_sigmoid(x: &Tensor<f32>) {
+                    let offsets = triton::arange(0, 64);
+                    let vals = triton::load(x + offsets);
+                    let result = triton::sigmoid(vals);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- sigmoid walker MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("arith.negf"), "sigmoid should emit arith.negf");
+        assert!(mlir.contains("math.exp"), "sigmoid should emit math.exp");
+        assert!(mlir.contains("arith.addf"), "sigmoid should emit arith.addf");
+        assert!(mlir.contains("arith.divf"), "sigmoid should emit arith.divf");
+    }
+
+    #[test]
+    fn walk_relu_emits_maximumf() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_relu(x: &Tensor<f32>) {
+                    let offsets = triton::arange(0, 64);
+                    let vals = triton::load(x + offsets);
+                    let result = triton::relu(vals);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- relu walker MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("arith.maximumf"), "relu should emit arith.maximumf");
+        assert!(
+            mlir.contains("arith.constant 0.000000e+00"),
+            "relu should emit zero constant"
+        );
+    }
+
+    // ── Atomic RMW integration tests ──────────────────────────────────
+
+    #[test]
+    fn walk_atomic_add_emits_tt_atomic_rmw_fadd() {
+        let mlir = walk_and_finish(
+            quote::quote! {
+                fn test_atomic(out: &mut Tensor<f32>, vals: &Tensor<f32>, N: i32) {
+                    let pid = triton::program_id(0);
+                    let offsets = triton::arange(0, 64);
+                    let mask = offsets < N;
+                    let data = triton::load(vals + offsets, mask);
+                    let out_ptrs = out + offsets;
+                    triton::atomic_add(out_ptrs, data, mask);
+                }
+            },
+            true,
+        );
+
+        eprintln!("--- atomic_add walker MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("tt.atomic_rmw"),
+            "atomic_add should emit tt.atomic_rmw"
+        );
+        assert!(
+            mlir.contains("fadd"),
+            "atomic_add on f32 should use fadd"
+        );
+        assert!(
+            mlir.contains("tensor<64x!tt.ptr<f32>>"),
+            "should have tensor of pointer types: {}",
+            mlir
+        );
+        assert!(
+            mlir.contains("tensor<64xf32>"),
+            "should have tensor<64xf32> value type"
+        );
+        assert!(
+            mlir.contains("tensor<64xi1>"),
+            "should have tensor<64xi1> mask type"
         );
     }
 }

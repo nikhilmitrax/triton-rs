@@ -817,6 +817,11 @@ impl IRBuilder {
         src_ty: TritonType,
         target_ty: TritonType,
     ) -> (String, TritonType) {
+        // No-op: same source and target type — just return the operand.
+        if src_ty == target_ty {
+            return (val.to_string(), target_ty);
+        }
+
         let src_elem = src_ty.elem_type();
         let target_elem = target_ty.elem_type();
 
@@ -927,6 +932,73 @@ impl IRBuilder {
     /// `%res = math.sqrt %val : <ty>`
     pub fn build_sqrt(&mut self, val: &str, ty: TritonType) -> String {
         self.build_unary_math_op("math.sqrt", val, ty)
+    }
+
+    /// `%res = math.sin %val : <ty>`
+    pub fn build_sin(&mut self, val: &str, ty: TritonType) -> String {
+        self.build_unary_math_op("math.sin", val, ty)
+    }
+
+    /// `%res = math.cos %val : <ty>`
+    pub fn build_cos(&mut self, val: &str, ty: TritonType) -> String {
+        self.build_unary_math_op("math.cos", val, ty)
+    }
+
+    /// `%res = math.tanh %val : <ty>`
+    pub fn build_tanh(&mut self, val: &str, ty: TritonType) -> String {
+        self.build_unary_math_op("math.tanh", val, ty)
+    }
+
+    /// Inline expansion of `relu(x)` → `maximum(x, 0.0)`.
+    ///
+    /// Emits a zero constant (splatted if tensor), then `arith.maximumf`.
+    pub fn build_relu(&mut self, val: &str, ty: TritonType) -> String {
+        // Create zero constant of the appropriate scalar type.
+        let elem_ty = ty.elem_type();
+        let zero_literal = if elem_ty.is_float_elem() {
+            "0.000000e+00"
+        } else {
+            "0"
+        };
+        let zero_id = self.build_constant(zero_literal, elem_ty.clone());
+
+        // If the input is a tensor, splat the scalar zero.
+        let zero_id = match &ty {
+            TritonType::Tensor(shape, _) => {
+                let (splat_id, _) = self.build_splat(&zero_id, elem_ty, shape.clone());
+                splat_id
+            }
+            _ => zero_id,
+        };
+
+        self.build_maximum(val, &zero_id, ty)
+    }
+
+    /// Inline expansion of `sigmoid(x)` → `1.0 / (1.0 + exp(-x))`.
+    ///
+    /// Emits: `arith.negf`, `math.exp`, `arith.constant 1.0`,
+    /// `arith.addf`, `arith.divf`.
+    pub fn build_sigmoid(&mut self, val: &str, ty: TritonType) -> String {
+        // neg_x = -x
+        let neg_x = self.build_negf(val, ty.clone());
+        // exp_neg_x = exp(-x)
+        let exp_neg_x = self.build_exp(&neg_x, ty.clone());
+
+        // Create constant 1.0 (splatted if tensor).
+        let elem_ty = ty.elem_type();
+        let one_id = self.build_constant("1.000000e+00", elem_ty.clone());
+        let one_id = match &ty {
+            TritonType::Tensor(shape, _) => {
+                let (splat_id, _) = self.build_splat(&one_id, elem_ty, shape.clone());
+                splat_id
+            }
+            _ => one_id,
+        };
+
+        // denom = 1.0 + exp(-x)
+        let denom = self.build_addf(&one_id, &exp_neg_x, ty.clone());
+        // result = 1.0 / denom
+        self.build_divf(&one_id, &denom, ty)
     }
 
     /// `%res = arith.maximumf %lhs, %rhs : <ty>` (float) or
@@ -1774,5 +1846,172 @@ module {
         assert!(mlir.contains("arith.maxsi"), "max on int should use arith.maxsi");
         assert!(mlir.contains("^bb0("), "should have bb0 block label");
         assert!(mlir.contains("tt.reduce.return"), "should have reduce.return");
+    }
+
+    // ── Cast builder tests ─────────────────────────────────────────────
+
+    #[test]
+    fn builder_cast_i32_to_f32_emits_sitofp() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let src_ty = TritonType::Tensor(vec![64], Box::new(TritonType::I32));
+        let target_ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let (res, res_ty) = b.build_cast("%0", src_ty, target_ty.clone());
+        b.end_function(None);
+
+        assert_eq!(res_ty, target_ty, "result type should be tensor<64xf32>");
+
+        let mlir = b.finish();
+        assert!(
+            mlir.contains("arith.sitofp"),
+            "i32 → f32 cast should emit arith.sitofp, got:\n{}",
+            mlir
+        );
+        assert!(
+            mlir.contains(&format!("{} = arith.sitofp", res)),
+            "result SSA should be on the LHS of arith.sitofp"
+        );
+    }
+
+    #[test]
+    fn builder_cast_f32_to_i32_emits_fptosi() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let src_ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let target_ty = TritonType::Tensor(vec![64], Box::new(TritonType::I32));
+        let (res, res_ty) = b.build_cast("%0", src_ty, target_ty.clone());
+        b.end_function(None);
+
+        assert_eq!(res_ty, target_ty);
+        let mlir = b.finish();
+        assert!(mlir.contains("arith.fptosi"), "f32 → i32 should emit arith.fptosi");
+        assert!(mlir.contains(&format!("{} = arith.fptosi", res)));
+    }
+
+    #[test]
+    fn builder_cast_f32_to_f16_emits_truncf() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let src_ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let target_ty = TritonType::Tensor(vec![64], Box::new(TritonType::F16));
+        let (_, res_ty) = b.build_cast("%0", src_ty, target_ty.clone());
+        b.end_function(None);
+
+        assert_eq!(res_ty, target_ty);
+        let mlir = b.finish();
+        assert!(mlir.contains("arith.truncf"), "f32 → f16 should emit arith.truncf");
+    }
+
+    #[test]
+    fn builder_cast_same_type_is_noop() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let (res, res_ty) = b.build_cast("%0", ty.clone(), ty.clone());
+        b.end_function(None);
+
+        assert_eq!(res, "%0", "same-type cast should return the original operand");
+        assert_eq!(res_ty, ty);
+
+        let mlir = b.finish();
+        assert!(
+            !mlir.contains("arith.sitofp")
+                && !mlir.contains("arith.fptosi")
+                && !mlir.contains("arith.truncf")
+                && !mlir.contains("arith.extf"),
+            "same-type cast should not emit any cast op"
+        );
+    }
+
+    // ── Composite activation tests ────────────────────────────────────
+
+    #[test]
+    fn builder_sigmoid_emits_correct_sequence() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let _res = b.build_sigmoid("%0", ty);
+        b.end_function(None);
+
+        let mlir = b.finish();
+        eprintln!("--- sigmoid MLIR ---\n{}", mlir);
+
+        assert!(mlir.contains("arith.negf"), "sigmoid should emit arith.negf for -x");
+        assert!(mlir.contains("math.exp"), "sigmoid should emit math.exp for exp(-x)");
+        assert!(
+            mlir.contains("arith.constant 1.000000e+00"),
+            "sigmoid should emit constant 1.0"
+        );
+        assert!(mlir.contains("arith.addf"), "sigmoid should emit arith.addf for 1+exp(-x)");
+        assert!(mlir.contains("arith.divf"), "sigmoid should emit arith.divf for 1/(1+exp(-x))");
+    }
+
+    #[test]
+    fn builder_relu_emits_maximumf() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let _res = b.build_relu("%0", ty);
+        b.end_function(None);
+
+        let mlir = b.finish();
+        eprintln!("--- relu MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("arith.constant 0.000000e+00"),
+            "relu should emit zero constant"
+        );
+        assert!(mlir.contains("tt.splat"), "relu should splat zero for tensor");
+        assert!(mlir.contains("arith.maximumf"), "relu should emit arith.maximumf");
+    }
+
+    // ── Atomic RMW tests ──────────────────────────────────────────────
+
+    #[test]
+    fn builder_atomic_rmw_fadd_with_mask() {
+        let mut b = IRBuilder::new();
+        b.begin_function("f", vec![], TritonType::Void, false);
+
+        let ptr_ty = TritonType::Tensor(
+            vec![64],
+            Box::new(TritonType::Ptr(Box::new(TritonType::F32))),
+        );
+        let val_ty = TritonType::Tensor(vec![64], Box::new(TritonType::F32));
+        let res = b.build_atomic_rmw("fadd", "%ptr", "%val", Some("%mask"), ptr_ty, val_ty);
+        b.end_function(None);
+
+        let mlir = b.finish();
+        eprintln!("--- atomic_rmw MLIR ---\n{}", mlir);
+
+        assert!(
+            mlir.contains("tt.atomic_rmw"),
+            "should emit tt.atomic_rmw"
+        );
+        assert!(
+            mlir.contains("fadd"),
+            "should emit fadd for float atomic add"
+        );
+        assert!(
+            mlir.contains(&format!("{} = tt.atomic_rmw", res)),
+            "result SSA should be on the LHS"
+        );
+        assert!(
+            mlir.contains("tensor<64x!tt.ptr<f32>>"),
+            "should have pointer tensor type"
+        );
+        assert!(
+            mlir.contains("tensor<64xf32>"),
+            "should have value tensor type"
+        );
+        assert!(
+            mlir.contains("tensor<64xi1>"),
+            "should have mask tensor type"
+        );
     }
 }
