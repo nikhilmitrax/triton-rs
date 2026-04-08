@@ -27,6 +27,10 @@ path = "src/math_ops.rs"
 name = "softmax"
 path = "src/softmax.rs"
 
+[[bin]]
+name = "flash_attention"
+path = "src/flash_attention.rs"
+
 [dependencies]
 triton-core = { path = "../triton-core" }
 triton-dsl-macro = { path = "../triton-dsl-macro" }

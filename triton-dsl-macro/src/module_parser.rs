@@ -80,20 +80,20 @@ pub struct KernelFunction {
 
 /// A parsed `triton_module! { ... }` block.
 ///
-/// Contains zero or more device-only helper functions and exactly one
-/// kernel entry point annotated with `#[kernel(...)]`.
+/// Contains zero or more device-only helper functions and one or more
+/// kernel entry points annotated with `#[kernel(...)]`.
 #[derive(Debug)]
 pub struct TritonModule {
     /// Helper functions callable from the kernel (device-only, no `#[kernel]`).
     pub device_fns: Vec<ItemFn>,
-    /// The single `#[kernel(...)]` entry point.
-    pub kernel: KernelFunction,
+    /// One or more `#[kernel(...)]` entry points.
+    pub kernels: Vec<KernelFunction>,
 }
 
 impl Parse for TritonModule {
     fn parse(input: ParseStream) -> Result<Self> {
         let mut device_fns = Vec::new();
-        let mut kernel: Option<KernelFunction> = None;
+        let mut kernels = Vec::new();
 
         // Parse successive `fn` items until the input stream is exhausted.
         while !input.is_empty() {
@@ -101,31 +101,24 @@ impl Parse for TritonModule {
 
             // Look for a `#[kernel(...)]` attribute on this function.
             if let Some(pos) = find_kernel_attr(&func.attrs) {
-                if kernel.is_some() {
-                    return Err(input.error(
-                        "only one function may be annotated with #[kernel(...)]; \
-                         found a second #[kernel] on `{}`",
-                    ));
-                }
-
                 // Extract metadata from the attribute and strip it.
                 let attr = func.attrs.remove(pos);
                 let meta = KernelMeta::from_attr(&attr)?;
 
-                kernel = Some(KernelFunction { func, meta });
+                kernels.push(KernelFunction { func, meta });
             } else {
                 device_fns.push(func);
             }
         }
 
-        let kernel = kernel.ok_or_else(|| {
-            input.error(
-                "triton_module! requires exactly one function annotated with \
+        if kernels.is_empty() {
+            return Err(input.error(
+                "triton_module! requires at least one function annotated with \
                  #[kernel(...)]; none found",
-            )
-        })?;
+            ));
+        }
 
-        Ok(TritonModule { device_fns, kernel })
+        Ok(TritonModule { device_fns, kernels })
     }
 }
 
@@ -246,14 +239,18 @@ fn snake_to_pascal(s: &str) -> String {
 ///
 /// Produces a struct like `pub struct MatmulBiasLauncher;` with
 /// associated constants, inspection methods, and the full launch body.
-pub fn generate_launcher_tokens(
-    module: &TritonModule,
+/// Generate the `quote!` token stream for a single launcher struct.
+///
+/// Called once per `#[kernel]` function. Each kernel gets its own
+/// launcher struct sharing the same MLIR module.
+pub fn generate_single_launcher_tokens(
+    kernel: &KernelFunction,
     mlir_text: &str,
 ) -> proc_macro2::TokenStream {
-    let kernel_fn = &module.kernel.func;
+    let kernel_fn = &kernel.func;
     let fn_name = &kernel_fn.sig.ident;
-    let num_warps = module.kernel.meta.num_warps() as i32;
-    let num_stages = module.kernel.meta.num_stages() as i32;
+    let num_warps = kernel.meta.num_warps() as i32;
+    let num_stages = kernel.meta.num_stages() as i32;
 
     // Struct name: snake_case → PascalCase + "Launcher"
     let struct_name_str = format!("{}Launcher", snake_to_pascal(&fn_name.to_string()));
@@ -474,6 +471,111 @@ fn find_kernel_attr(attrs: &[Attribute]) -> Option<usize> {
     attrs.iter().position(|attr| attr.path().is_ident("kernel"))
 }
 
+/// Returns the index of the first `#[constants(...)]` attribute, if any.
+fn find_constants_attr(attrs: &[Attribute]) -> Option<usize> {
+    attrs.iter().position(|attr| attr.path().is_ident("constants"))
+}
+
+// ── TritonDevice ─────────────────────────────────────────────────────
+
+/// A parsed `triton_device! { ... }` block.
+///
+/// Contains one or more device-only helper functions with optional
+/// compile-time constants declared via `#[constants(...)]`.
+#[derive(Debug)]
+pub struct TritonDevice {
+    /// Device helper functions.
+    pub device_fns: Vec<ItemFn>,
+    /// Compile-time constants (e.g. `BLOCK_M = 64`).
+    pub constants: HashMap<String, Lit>,
+}
+
+impl Parse for TritonDevice {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let mut device_fns = Vec::new();
+        let mut constants = HashMap::new();
+
+        // Check for a leading `#[constants(...)]` attribute on the first
+        // function, or as a standalone outer attribute.
+        // We'll collect it from each function's attributes for simplicity.
+        let mut constants_parsed = false;
+
+        while !input.is_empty() {
+            let mut func: ItemFn = input.parse()?;
+
+            // Extract `#[constants(...)]` from the first function's attrs
+            // (convention: put it on the first fn or any fn).
+            if !constants_parsed {
+                if let Some(pos) = find_constants_attr(&func.attrs) {
+                    let attr = func.attrs.remove(pos);
+                    let meta = KernelMeta::from_attr(&attr)?;
+                    constants = meta.params;
+                    constants_parsed = true;
+                }
+            }
+
+            // Strip any remaining #[constants] attrs from other functions.
+            if let Some(pos) = find_constants_attr(&func.attrs) {
+                let attr = func.attrs.remove(pos);
+                let extra_meta = KernelMeta::from_attr(&attr)?;
+                constants.extend(extra_meta.params);
+            }
+
+            device_fns.push(func);
+        }
+
+        if device_fns.is_empty() {
+            return Err(input.error(
+                "triton_device! requires at least one function",
+            ));
+        }
+
+        Ok(TritonDevice { device_fns, constants })
+    }
+}
+
+// ── Module path resolution ──────────────────────────────────────────
+
+/// Resolve a Rust module path (e.g. `crate::device::activations`) to a
+/// filesystem path relative to `CARGO_MANIFEST_DIR`.
+///
+/// Tries `src/<segments>.rs` first, then `src/<segments>/mod.rs`.
+/// Returns `None` if neither exists.
+pub fn resolve_module_path(module_path: &str, manifest_dir: &str) -> Option<String> {
+    // Strip leading `crate::` if present.
+    let path = module_path
+        .strip_prefix("crate::")
+        .unwrap_or(module_path);
+
+    // Convert `::` separators to `/`.
+    let rel = path.replace("::", "/");
+
+    // Try <manifest_dir>/src/<rel>.rs
+    let file_path = format!("{}/src/{}.rs", manifest_dir, rel);
+    if std::path::Path::new(&file_path).exists() {
+        return Some(file_path);
+    }
+
+    // Try <manifest_dir>/src/<rel>/mod.rs
+    let mod_path = format!("{}/src/{}/mod.rs", manifest_dir, rel);
+    if std::path::Path::new(&mod_path).exists() {
+        return Some(mod_path);
+    }
+
+    None
+}
+
+/// Compute the deterministic `$OUT_DIR` file path for a device function
+/// library's MLIR cache.
+///
+/// Returns `<out_dir>/triton_device/<module_path_underscored>.mlir`.
+pub fn device_mlir_cache_path(module_path: &str, out_dir: &str) -> String {
+    let sanitized = module_path
+        .replace("::", "_")
+        .replace('/', "_");
+    format!("{}/triton_device/{}.mlir", out_dir, sanitized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,13 +596,14 @@ mod tests {
 
         assert_eq!(module.device_fns.len(), 1);
         assert_eq!(module.device_fns[0].sig.ident, "helper");
-        assert_eq!(module.kernel.func.sig.ident, "my_kernel");
+        assert_eq!(module.kernels.len(), 1);
+        assert_eq!(module.kernels[0].func.sig.ident, "my_kernel");
         assert_eq!(
-            module.kernel.meta.params.len(),
+            module.kernels[0].meta.params.len(),
             1,
             "expected 1 kernel meta param"
         );
-        assert!(module.kernel.meta.params.contains_key("BLOCK_SIZE"));
+        assert!(module.kernels[0].meta.params.contains_key("BLOCK_SIZE"));
     }
 
     #[test]
@@ -514,9 +617,9 @@ mod tests {
         .expect("failed to parse TritonModule");
 
         assert!(module.device_fns.is_empty());
-        assert_eq!(module.kernel.meta.params.len(), 2);
-        assert!(module.kernel.meta.params.contains_key("BLOCK_SIZE"));
-        assert!(module.kernel.meta.params.contains_key("NUM_WARPS"));
+        assert_eq!(module.kernels[0].meta.params.len(), 2);
+        assert!(module.kernels[0].meta.params.contains_key("BLOCK_SIZE"));
+        assert!(module.kernels[0].meta.params.contains_key("NUM_WARPS"));
     }
 
     #[test]
@@ -530,18 +633,24 @@ mod tests {
     }
 
     #[test]
-    fn reject_duplicate_kernel() {
-        let result = syn::parse2::<TritonModule>(quote::quote! {
+    fn parse_multiple_kernels() {
+        let module: TritonModule = syn::parse2(quote::quote! {
+            fn shared_helper(x: f32) -> f32 {
+                x + 1.0
+            }
+
             #[kernel(BLOCK_SIZE = 64)]
-            fn k1(n: usize) {}
+            fn forward(n: usize) {}
 
             #[kernel(BLOCK_SIZE = 128)]
-            fn k2(n: usize) {}
-        });
-        assert!(
-            result.is_err(),
-            "should reject module with two #[kernel] functions"
-        );
+            fn backward(n: usize) {}
+        })
+        .expect("failed to parse TritonModule");
+
+        assert_eq!(module.device_fns.len(), 1);
+        assert_eq!(module.kernels.len(), 2);
+        assert_eq!(module.kernels[0].func.sig.ident, "forward");
+        assert_eq!(module.kernels[1].func.sig.ident, "backward");
     }
 
     #[test]
@@ -554,8 +663,8 @@ mod tests {
         })
         .expect("failed to parse TritonModule");
 
-        assert_eq!(module.kernel.meta.num_warps(), 4, "default num_warps should be 4");
-        assert_eq!(module.kernel.meta.num_stages(), 3, "default num_stages should be 3");
+        assert_eq!(module.kernels[0].meta.num_warps(), 4, "default num_warps should be 4");
+        assert_eq!(module.kernels[0].meta.num_stages(), 3, "default num_stages should be 3");
     }
 
     #[test]
@@ -568,8 +677,8 @@ mod tests {
         })
         .expect("failed to parse TritonModule");
 
-        assert_eq!(module.kernel.meta.num_warps(), 8);
-        assert_eq!(module.kernel.meta.num_stages(), 5);
+        assert_eq!(module.kernels[0].meta.num_warps(), 8);
+        assert_eq!(module.kernels[0].meta.num_stages(), 5);
     }
 
     // ── Launcher codegen tests ───────────────────────────────────────
@@ -660,7 +769,7 @@ mod tests {
         })
         .expect("failed to parse");
 
-        let tokens = generate_launcher_tokens(&module, "fake_mlir");
+        let tokens = generate_single_launcher_tokens(&module.kernels[0], "fake_mlir");
         let output = tokens.to_string();
 
         // Struct name should be PascalCase + Launcher
@@ -687,5 +796,56 @@ mod tests {
         assert!(output.contains("compile_or_get"), "expected compile_or_get call in launch body");
         assert!(output.contains("launch_builder"), "expected launch_builder call in launch body");
         assert!(output.contains("scratch_bufs"), "expected scratch buffer allocation");
+    }
+
+    // ── TritonDevice tests ───────────────────────────────────────────
+
+    #[test]
+    fn parse_simple_device_module() {
+        let device: TritonDevice = syn::parse2(quote::quote! {
+            fn silu(x: f32) -> f32 {
+                x + 1.0
+            }
+
+            fn gelu(x: f32) -> f32 {
+                x * 0.5
+            }
+        })
+        .expect("failed to parse TritonDevice");
+
+        assert_eq!(device.device_fns.len(), 2);
+        assert_eq!(device.device_fns[0].sig.ident, "silu");
+        assert_eq!(device.device_fns[1].sig.ident, "gelu");
+        assert!(device.constants.is_empty());
+    }
+
+    #[test]
+    fn parse_device_module_with_constants() {
+        let device: TritonDevice = syn::parse2(quote::quote! {
+            #[constants(BLOCK_M = 64, BLOCK_N = 32)]
+            fn load_tile(x: f32) -> f32 {
+                x
+            }
+        })
+        .expect("failed to parse TritonDevice");
+
+        assert_eq!(device.device_fns.len(), 1);
+        assert_eq!(device.constants.len(), 2);
+        assert!(device.constants.contains_key("BLOCK_M"));
+        assert!(device.constants.contains_key("BLOCK_N"));
+    }
+
+    #[test]
+    fn reject_empty_device_module() {
+        let result = syn::parse2::<TritonDevice>(quote::quote! {});
+        assert!(result.is_err(), "should reject empty triton_device!");
+    }
+
+    // ── Path resolution tests ────────────────────────────────────────
+
+    #[test]
+    fn device_mlir_cache_path_format() {
+        let path = device_mlir_cache_path("crate::device::activations", "/tmp/out");
+        assert_eq!(path, "/tmp/out/triton_device/crate_device_activations.mlir");
     }
 }

@@ -1,11 +1,20 @@
 # triton-rs
 
-Write GPU kernels in Rust. Compile them through OpenAI's [Triton](https://github.com/triton-lang/triton) compiler. Run them on NVIDIA GPUs.
+Experimental Rust library GPU kernels in Rust. Compile them through OpenAI's [Triton](https://github.com/triton-lang/triton) compiler. Run them on NVIDIA GPUs.
 
 ```
 Rust DSL  →  proc-macro  →  MLIR  →  Triton compiler (C++ FFI)  →  PTX  →  GPU
 ```
 
+## Status
+- Feature complete for basic use cases, upto and including being able to write and compile flash attention. (See `examples/`)
+- The API surface area probably needs some refactor.
+    - There is currently no ergonomic way to distribute/import 'partial' kernels. (`triton_module` is redistributable)
+    - No real "JIT". The kernels are converted to PTX at compile-time. (This is debatable as I consider it an advantage for large-scale deployments to pre-compile the kernels)
+    - `triton_module` is a bit clunky an interface. 
+- For production use case, I recommend people currently look at https://github.com/NVlabs/cutile-rs as the safer bet right now.
+
+ 
 ## What is this?
 
 `triton-rs` lets you write Triton GPU kernels entirely in Rust. A `triton_module!` proc-macro walks your Rust AST at compile time and emits Triton-dialect MLIR. At runtime, the MLIR is compiled to PTX through the real Triton C++ compiler via FFI, then launched on GPU through [`cudarc`](https://github.com/coreylowman/cudarc).
