@@ -28,7 +28,12 @@ pub struct CacheKey {
 
 impl CacheKey {
     /// Build a new cache key.
-    pub fn new(mlir: impl Into<String>, num_warps: i32, num_stages: i32, compute_capability: i32) -> Self {
+    pub fn new(
+        mlir: impl Into<String>,
+        num_warps: i32,
+        num_stages: i32,
+        compute_capability: i32,
+    ) -> Self {
         Self {
             mlir: mlir.into(),
             num_warps,

@@ -31,9 +31,23 @@ path = "src/softmax.rs"
 name = "flash_attention"
 path = "src/flash_attention.rs"
 
+[[bin]]
+name = "ast_test"
+path = "src/ast_test.rs"
+
+[[bin]]
+name = "matmul_bias_autotune"
+path = "src/matmul_bias_autotune.rs"
+
+[[bin]]
+name = "debug_barrier"
+path = "src/debug_barrier.rs"
+
 [dependencies]
 triton-core = { path = "../triton-core" }
 triton-dsl-macro = { path = "../triton-dsl-macro" }
 triton-backend = { path = "../triton-backend" }
 cudarc = { workspace = true }
 anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

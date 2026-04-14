@@ -63,7 +63,11 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
-
+#include "llvm/Linker/Linker.h"
+#include "llvm/IRReader/IRReader.h"
+#include "llvm/Support/SourceMgr.h"
+#include <unordered_set>
+#include <filesystem>
 // ─── One-time LLVM initialization ────────────────────────────────────
 static std::once_flag g_llvm_init;
 
@@ -232,6 +236,52 @@ CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, in
     // 6. Compile LLVM IR → PTX via NVPTX backend
     llvm::Triple target_triple("nvptx64-nvidia-cuda");
     llvm_module->setTargetTriple(target_triple);
+
+    // 6a. Link libdevice.10.bc for math intrinsics
+    {
+        std::vector<std::string> search_paths = {
+            "/usr/local/cuda/nvvm/libdevice/libdevice.10.bc",
+            "/opt/cuda/nvvm/libdevice/libdevice.10.bc",
+            "/home/nikhil/dev/triton-rs/triton-src/third_party/nvidia/backend/lib/libdevice.10.bc",
+        };
+        if (const char* env_p = std::getenv("TRITON_RS_LIBDEVICE_PATH")) {
+            search_paths.insert(search_paths.begin(), env_p);
+        }
+
+        std::string libdevice_path;
+        for (const auto& path : search_paths) {
+            if (std::filesystem::exists(path)) {
+                libdevice_path = path;
+                break;
+            }
+        }
+
+        if (!libdevice_path.empty()) {
+            llvm::Linker linker(*llvm_module);
+            llvm::SMDiagnostic err;
+            std::unique_ptr<llvm::Module> libMod = llvm::parseIRFile(libdevice_path, err, llvm_ctx);
+            if (libMod) {
+                libMod->setTargetTriple(llvm_module->getTargetTriple());
+                libMod->setDataLayout(llvm_module->getDataLayout());
+
+                std::unordered_set<std::string> externalFns;
+                for (llvm::Function &fn : libMod->functions()) {
+                    if (!fn.isDeclaration()) {
+                        externalFns.insert(fn.getName().str());
+                    }
+                }
+
+                if (!linker.linkInModule(std::move(libMod), llvm::Linker::Flags::LinkOnlyNeeded)) {
+                    // Mark linked-in functions as internal
+                    for (llvm::Function &fn : llvm_module->functions()) {
+                        if (externalFns.count(fn.getName().str())) {
+                            fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     std::string error_str;
     auto* llvm_target = llvm::TargetRegistry::lookupTarget(

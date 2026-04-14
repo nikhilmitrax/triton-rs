@@ -22,56 +22,58 @@
 //! compares GPU results element-wise with a relative tolerance.
 
 use triton_core::{Tensor, triton};
-use triton_dsl_macro::triton_module;
+use triton_dsl_macro::{device_fn, kernel};
 
 use cudarc::driver::CudaContext;
+
+#[macro_use]
+#[path = "print_utils.rs"]
+mod print_utils;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Kernel definition
 // ═══════════════════════════════════════════════════════════════════════
 
-triton_module! {
-    #[kernel(BLOCK_SIZE = 256)]
-    #[allow(non_snake_case, unused_variables, dead_code)]
-    fn softmax(
-        input: &Tensor<f32>,
-        output: &mut Tensor<f32>,
-        row_stride: i32,
-        N_COLS: i32
-    ) {
-        // 1 block = 1 row of the matrix
-        let row_idx = triton::program_id(0);
+#[kernel]
+#[allow(non_snake_case, unused_variables, dead_code)]
+pub fn softmax<const BLOCK_SIZE: i32>(
+    input: &Tensor<f32>,
+    output: &mut Tensor<f32>,
+    row_stride: i32,
+    n_cols: i32,
+) {
+    // 1 block = 1 row of the matrix
+    let row_idx = triton::program_id(0);
 
-        // Setup pointers for this specific row
-        let row_start_ptr = input + (row_idx * row_stride);
-        let col_offsets = triton::arange(0, BLOCK_SIZE);
-        let mask = col_offsets < N_COLS;
+    // Setup pointers for this specific row
+    let row_start_ptr = input + (row_idx * row_stride);
+    let col_offsets = triton::arange(0, BLOCK_SIZE);
+    let mask = col_offsets < n_cols;
 
-        // Load the row (padded with -infinity so they don't affect the max)
-        let row_ptrs = row_start_ptr + col_offsets;
-        let raw_vals = triton::load_masked(row_ptrs, mask);
-        let safe_vals = triton::where_(mask, raw_vals, -10000.0);
+    // Load the row (padded with -infinity so they don't affect the max)
+    let row_ptrs = row_start_ptr + col_offsets;
+    let raw_vals = triton::load_masked(row_ptrs, mask);
+    let safe_vals = triton::where_(mask, raw_vals, -10000.0);
 
-        // 1. Reduce: Find the max for numerical stability
-        let row_max = triton::max(&safe_vals, 0);
+    // 1. Reduce: Find the max for numerical stability
+    let row_max = triton::max(&safe_vals, 0);
 
-        // 2. Element-wise: Subtract max and exponentiate
-        // (row_max is automatically splatted by our DSL!)
-        let shifted = safe_vals - row_max;
+    // 2. Element-wise: Subtract max and exponentiate
+    // (row_max is automatically splatted by our DSL!)
+    let shifted = safe_vals - row_max;
 
-        // exp(-10000.0) is effectively 0, so padded values won't affect the sum
-        let numerator = triton::exp(shifted);
+    // exp(-10000.0) is effectively 0, so padded values won't affect the sum
+    let numerator = triton::exp(shifted);
 
-        // 3. Reduce: Sum the exponentials
-        let denominator = triton::sum(&numerator, 0);
+    // 3. Reduce: Sum the exponentials
+    let denominator = triton::sum(&numerator, 0);
 
-        // 4. Element-wise: Divide and store
-        // (denominator is automatically splatted!)
-        let softmax_res = numerator / denominator;
+    // 4. Element-wise: Divide and store
+    // (denominator is automatically splatted!)
+    let softmax_res = numerator / denominator;
 
-        let out_row_start = output + (row_idx * row_stride);
-        triton::store_masked(out_row_start + col_offsets, softmax_res, mask);
-    }
+    let out_row_start = output + (row_idx * row_stride);
+    triton::store_masked(out_row_start + col_offsets, softmax_res, mask);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -102,51 +104,47 @@ const N_ROWS: usize = 128;
 /// Number of columns — intentionally not a multiple of BLOCK_SIZE.
 const NUM_COLS: usize = 200;
 
-/// Block size must match the kernel's compile-time constant.
-const BLOCK_SIZE: usize = 256;
-
 /// Row stride (columns per row in memory, padded to BLOCK_SIZE for alignment).
 const ROW_STRIDE: usize = NUM_COLS;
 
 fn main() -> anyhow::Result<()> {
-    println!("╔══════════════════════════════════════════════════════╗");
-    println!("║  Triton Softmax — Row-wise Fused Softmax            ║");
-    println!("╚══════════════════════════════════════════════════════╝");
-    println!();
-    println!("  Matrix:     {} × {}", N_ROWS, NUM_COLS);
-    println!("  BLOCK_SIZE: {}", BLOCK_SIZE);
-    println!("  Grid:       ({}, 1, 1) — one block per row", N_ROWS);
+    banner!("Triton Softmax — Row-wise Fused Softmax");
+    desc!("Matrix:     {} × {}", N_ROWS, NUM_COLS);
+    desc!("BLOCK_SIZE: {}", 256);
+    desc!("Grid:       ({}, 1, 1) — one block per row", N_ROWS);
     println!();
 
     // ── Step 1: Inspect via launcher ─────────────────────────────────
-    println!("── Step 1: Launcher Inspection ──────────────────────────");
-    println!("  Struct:        SoftmaxLauncher");
-    println!("  NUM_WARPS:     {}", SoftmaxLauncher::NUM_WARPS);
-    println!("  NUM_STAGES:    {}", SoftmaxLauncher::NUM_STAGES);
-    println!("  NUM_USER_ARGS: {}", SoftmaxLauncher::NUM_USER_ARGS);
-    println!();
+    step!(1, "Launcher Inspection");
+    launcher_info!(
+        "softmaxLauncher::<256>",
+        softmaxLauncher::<256>::NUM_WARPS,
+        softmaxLauncher::<256>::NUM_STAGES,
+        softmaxLauncher::<256>::NUM_USER_ARGS
+    );
 
     // ── Step 2: Show the generated MLIR ──────────────────────────────
-    println!("── Step 2: Generated MLIR ──────────────────────────────");
-    println!("{}", SoftmaxLauncher::MLIR);
+    step!(2, "Generated MLIR");
 
     // Verify MLIR contains the expected ops
-    let mlir = SoftmaxLauncher::MLIR;
-    assert!(mlir.contains("math.exp"),      "MLIR should contain math.exp");
-    assert!(mlir.contains("tt.reduce"),     "MLIR should contain tt.reduce");
-    assert!(mlir.contains("arith.select"),  "MLIR should contain arith.select");
-    println!("  ✓ MLIR contains math.exp, tt.reduce, arith.select");
-    println!();
+    let mlir_compiler = triton_backend::ir_compiler::MlirCompiler::new();
+    let mlir = mlir_compiler.compile(&softmaxLauncher::<256>::compile());
+    assert!(mlir.contains("math.exp"), "MLIR should contain math.exp");
+    assert!(mlir.contains("tt.reduce"), "MLIR should contain tt.reduce");
+    assert!(
+        mlir.contains("arith.select"),
+        "MLIR should contain arith.select"
+    );
+    status_done!("MLIR natively compiled contains math.exp, tt.reduce, arith.select");
 
     // ── Step 3: Initialize CUDA ──────────────────────────────────────
-    println!("── Step 3: Initializing CUDA ────────────────────────────");
+    step!(3, "Initializing CUDA");
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
-    println!("  ✓ CUDA initialized on device 0");
-    println!();
+    status_done!("CUDA initialized on device 0");
 
     // ── Step 4: Prepare host data ────────────────────────────────────
-    println!("── Step 4: Preparing data ({} × {}) ─────────────────────", N_ROWS, NUM_COLS);
+    step!(4, "Preparing data ({} × {})", N_ROWS, NUM_COLS);
 
     // Deterministic "random" matrix: sin-based values for reproducibility
     let input_host: Vec<f32> = (0..N_ROWS * NUM_COLS)
@@ -159,33 +157,35 @@ fn main() -> anyhow::Result<()> {
 
     let expected = cpu_softmax(&input_host, N_ROWS, NUM_COLS);
 
-    println!("  ✓ Input matrix generated (sin-based deterministic values)");
-    println!("  ✓ CPU reference softmax computed");
-    println!();
+    status!("Input matrix generated (sin-based deterministic values)");
+    status_done!("CPU reference softmax computed");
 
     // ── Step 5: Allocate device memory ───────────────────────────────
-    println!("── Step 5: Allocating device memory ───────────────────────");
+    step!(5, "Allocating device memory");
     let input_dev = stream.memcpy_stod(&input_host)?;
     let mut output_dev = stream.alloc_zeros::<f32>(N_ROWS * NUM_COLS)?;
-    println!("  ✓ Input and output buffers allocated");
-    println!();
+    status_done!("Input and output buffers allocated");
 
     // ── Step 6: Launch via auto-generated launcher ───────────────────
-    println!("── Step 6: Launching kernel via SoftmaxLauncher ──────────");
-    println!("  grid=({}, 1, 1)", N_ROWS);
+    step!(6, "Launching kernel via SoftmaxLauncher");
+    grid!(N_ROWS as u32, 1, 1);
 
-    SoftmaxLauncher::launch(
+    softmaxLauncher::<256>::launch(
         &stream,
-        N_ROWS as u32, 1, 1,
-        &input_dev, &mut output_dev, ROW_STRIDE as i32, NUM_COLS as i32,
+        N_ROWS as u32,
+        1,
+        1,
+        &input_dev,
+        &mut output_dev,
+        ROW_STRIDE as i32,
+        NUM_COLS as i32,
     )?;
 
     stream.synchronize()?;
-    println!("  ✓ Kernel executed");
-    println!();
+    status_done!("Kernel executed");
 
     // ── Step 7: Validate results ─────────────────────────────────────
-    println!("── Step 7: Validating results ─────────────────────────────");
+    step!(7, "Validating results");
     let output_host: Vec<f32> = stream.memcpy_dtov(&output_dev)?;
 
     let mut max_err: f32 = 0.0;
@@ -213,42 +213,47 @@ fn main() -> anyhow::Result<()> {
         let row_sum: f32 = (0..NUM_COLS).map(|c| output_host[r * NUM_COLS + c]).sum();
         if (row_sum - 1.0).abs() > 1e-3 {
             if row_sum_errors < 3 {
-                eprintln!("  ROW SUM ERROR: row {} sums to {:.6} (expected 1.0)", r, row_sum);
+                eprintln!(
+                    "  ROW SUM ERROR: row {} sums to {:.6} (expected 1.0)",
+                    r, row_sum
+                );
             }
             row_sum_errors += 1;
         }
     }
 
-    println!();
     if errors == 0 && row_sum_errors == 0 {
-        println!("╔══════════════════════════════════════════════════════╗");
-        println!("║  ✅ ALL {} ELEMENTS CORRECT                  ║", N_ROWS * NUM_COLS);
-        println!("║     Max absolute error: {:.2e}                      ║", max_err);
-        println!("║  ✅ ALL {} ROWS SUM TO ~1.0                        ║", N_ROWS);
-        println!("╚══════════════════════════════════════════════════════╝");
+        success_box!(
+            N_ROWS * NUM_COLS,
+            max_err,
+            format!("ALL {} ROWS SUM TO ~1.0", N_ROWS),
+        );
     } else {
+        println!();
         if errors > 0 {
-            println!("  ❌ {} / {} elements had mismatches (max err={:.2e})",
-                errors, N_ROWS * NUM_COLS, max_err);
+            error_count!(errors, N_ROWS * NUM_COLS, max_err);
         }
         if row_sum_errors > 0 {
-            println!("  ❌ {} / {} rows had bad sums", row_sum_errors, N_ROWS);
+            error_msg!("{} / {} rows had bad sums", row_sum_errors, N_ROWS);
         }
         std::process::exit(1);
     }
 
     // Sample results
-    println!();
-    println!("Sample results (first row, first 5 cols):");
+    sample_header!("first row, first 5 cols");
     for c in 0..5usize {
-        println!("  softmax[0,{}] = {:.6} (expected {:.6})",
-            c, output_host[c], expected[c]);
+        sample!(
+            "softmax[0,{}] = {:.6} (expected {:.6})",
+            c,
+            output_host[c],
+            expected[c]
+        );
     }
     println!();
     println!("Row sum check (first 3 rows):");
     for r in 0..3 {
         let row_sum: f32 = (0..NUM_COLS).map(|c| output_host[r * NUM_COLS + c]).sum();
-        println!("  row {} sum = {:.6}", r, row_sum);
+        sample!("row {} sum = {:.6}", r, row_sum);
     }
 
     Ok(())

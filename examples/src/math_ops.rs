@@ -13,39 +13,41 @@
 //!              = max(exp(a[i]/2), exp(b[i]/2))
 
 use triton_core::{Tensor, triton};
-use triton_dsl_macro::triton_module;
+use triton_dsl_macro::{device_fn, kernel};
 
 use cudarc::driver::CudaContext;
+
+#[macro_use]
+#[path = "print_utils.rs"]
+mod print_utils;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Kernel definition
 // ═══════════════════════════════════════════════════════════════════════
 
-triton_module! {
-    #[kernel(BLOCK_SIZE = 256)]
-    #[allow(non_snake_case, unused_variables, dead_code)]
-    fn math_ops(
-        a: &Tensor<f32>,
-        b: &Tensor<f32>,
-        y: &mut Tensor<f32>,
-        N: i32
-    ) {
-        let pid = triton::program_id(0);
-        let offsets = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
-        let mask = offsets < N;
+#[kernel]
+#[allow(non_snake_case, unused_variables, dead_code)]
+pub fn math_ops<const BLOCK_SIZE: i32>(
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    y: &mut Tensor<f32>,
+    N: i32,
+) {
+    let pid = triton::program_id(0);
+    let offsets = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
+    let mask = offsets < N;
 
-        let a_val = triton::load_masked(a + offsets, mask);
-        let b_val = triton::load_masked(b + offsets, mask);
+    let a_val = triton::load_masked(a + offsets, mask);
+    let b_val = triton::load_masked(b + offsets, mask);
 
-        // ── Math dialect ops (all tensor<256xf32>) ───────────────────
-        let exp_a = triton::exp(a_val);                  // math.exp
-        let exp_b = triton::exp(b_val);                  // math.exp
-        let sqrt_a = triton::sqrt(exp_a);                // math.sqrt
-        let sqrt_b = triton::sqrt(exp_b);                // math.sqrt
-        let result = triton::maximum(sqrt_a, sqrt_b);    // arith.maximumf
+    // ── Math dialect ops (all tensor<256xf32>) ───────────────────
+    let exp_a = triton::exp(a_val); // math.exp
+    let exp_b = triton::exp(b_val); // math.exp
+    let sqrt_a = triton::sqrt(exp_a); // math.sqrt
+    let sqrt_b = triton::sqrt(exp_b); // math.sqrt
+    let result = triton::maximum(sqrt_a, sqrt_b); // arith.maximumf
 
-        triton::store_masked(y + offsets, result, mask);
-    }
+    triton::store_masked(y + offsets, result, mask);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -53,51 +55,51 @@ triton_module! {
 // ═══════════════════════════════════════════════════════════════════════
 
 const ARRAY_SIZE: usize = 1000;
-const BLOCK_SIZE: usize = 256;
-const NUM_BLOCKS: usize = (ARRAY_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE;
+const NUM_BLOCKS: usize = (ARRAY_SIZE + 255) / 256;
 
 fn main() -> anyhow::Result<()> {
-    println!("╔══════════════════════════════════════════════════════╗");
-    println!("║  Triton Math Ops — exp / sqrt / maximum             ║");
-    println!("╚══════════════════════════════════════════════════════╝");
-    println!();
-    println!("  y = max(sqrt(exp(a)), sqrt(exp(b)))");
-    println!("  N = {} (BLOCK_SIZE = {})", ARRAY_SIZE, BLOCK_SIZE);
+    banner!("Triton Math Ops — exp / sqrt / maximum");
+    desc!("y = max(sqrt(exp(a)), sqrt(exp(b)))");
+    desc!("N = {} (BLOCK_SIZE = {})", ARRAY_SIZE, 256);
     println!();
 
     // ── Step 1: Inspect via launcher ─────────────────────────────────
-    println!("── Step 1: Launcher Inspection ──────────────────────────");
-    println!("  Struct:        MathOpsLauncher");
-    println!("  NUM_WARPS:     {}", MathOpsLauncher::NUM_WARPS);
-    println!("  NUM_STAGES:    {}", MathOpsLauncher::NUM_STAGES);
-    println!("  NUM_USER_ARGS: {}", MathOpsLauncher::NUM_USER_ARGS);
-    println!();
+    step!(1, "Launcher Inspection");
+    launcher_info!(
+        "math_opsLauncher::<256>",
+        math_opsLauncher::<256>::NUM_WARPS,
+        math_opsLauncher::<256>::NUM_STAGES,
+        math_opsLauncher::<256>::NUM_USER_ARGS
+    );
 
     // ── Step 2: Show the generated MLIR ──────────────────────────────
-    println!("── Step 2: Generated MLIR ──────────────────────────────");
-    println!("{}", MathOpsLauncher::MLIR);
+    step!(2, "Generated MLIR");
 
     // Verify MLIR contains the expected ops
-    let mlir = MathOpsLauncher::MLIR;
-    assert!(mlir.contains("math.exp"),       "MLIR should contain math.exp");
-    assert!(mlir.contains("math.sqrt"),      "MLIR should contain math.sqrt");
-    assert!(mlir.contains("arith.maximumf"), "MLIR should contain arith.maximumf");
-    println!("  ✓ MLIR contains math.exp, math.sqrt, arith.maximumf");
-    println!();
+    let mlir_compiler = triton_backend::ir_compiler::MlirCompiler::new();
+    let mlir = mlir_compiler.compile(&math_opsLauncher::<256>::compile());
+    assert!(mlir.contains("math.exp"), "MLIR should contain math.exp");
+    assert!(mlir.contains("math.sqrt"), "MLIR should contain math.sqrt");
+    assert!(
+        mlir.contains("arith.maximumf"),
+        "MLIR should contain arith.maximumf"
+    );
+    status_done!("MLIR natively compiled contains math.exp, math.sqrt, arith.maximumf");
 
     // ── Step 3: Initialize CUDA ──────────────────────────────────────
-    println!("── Step 3: Initializing CUDA ────────────────────────────");
+    step!(3, "Initializing CUDA");
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
-    println!("  ✓ CUDA initialized on device 0");
-    println!();
+    status_done!("CUDA initialized on device 0");
 
     // ── Step 4: Prepare host data ────────────────────────────────────
-    println!("── Step 4: Preparing data (N = {}) ───────────────────────", ARRAY_SIZE);
+    step!(4, "Preparing data (N = {})", ARRAY_SIZE);
 
     // a[i] = i * 0.01, b[i] = (N-1-i) * 0.01  (cross at midpoint)
     let a_host: Vec<f32> = (0..ARRAY_SIZE).map(|i| i as f32 * 0.01).collect();
-    let b_host: Vec<f32> = (0..ARRAY_SIZE).map(|i| (ARRAY_SIZE - 1 - i) as f32 * 0.01).collect();
+    let b_host: Vec<f32> = (0..ARRAY_SIZE)
+        .map(|i| (ARRAY_SIZE - 1 - i) as f32 * 0.01)
+        .collect();
 
     // expected: max(sqrt(exp(a)), sqrt(exp(b))) = max(exp(a/2), exp(b/2))
     let y_expected: Vec<f32> = a_host
@@ -106,36 +108,38 @@ fn main() -> anyhow::Result<()> {
         .map(|(&a, &b)| a.exp().sqrt().max(b.exp().sqrt()))
         .collect();
 
-    println!("  ✓ a[i] = i*0.01, b[i] = (N-1-i)*0.01");
-    println!("  ✓ Crossover at midpoint (i=500)");
-    println!();
+    status!("a[i] = i*0.01, b[i] = (N-1-i)*0.01");
+    status_done!("Crossover at midpoint (i=500)");
 
     // ── Step 5: Allocate device memory ───────────────────────────────
-    println!("── Step 5: Allocating device memory ───────────────────────");
+    step!(5, "Allocating device memory");
     let a_dev = stream.memcpy_stod(&a_host)?;
     let b_dev = stream.memcpy_stod(&b_host)?;
     let mut y_dev = stream.alloc_zeros::<f32>(ARRAY_SIZE)?;
-    println!("  ✓ All buffers allocated");
-    println!();
+    status_done!("All buffers allocated");
 
     // ── Step 6: Launch via auto-generated launcher ───────────────────
-    println!("── Step 6: Launching kernel via MathOpsLauncher ──────────");
-    println!("  grid=({}, 1, 1)", NUM_BLOCKS);
+    step!(6, "Launching kernel via MathOpsLauncher");
+    grid!(NUM_BLOCKS as u32, 1, 1);
 
     let n_param = ARRAY_SIZE as i32;
 
-    MathOpsLauncher::launch(
+    math_opsLauncher::<256>::launch(
         &stream,
-        NUM_BLOCKS as u32, 1, 1,
-        &a_dev, &b_dev, &mut y_dev, n_param,
+        NUM_BLOCKS as u32,
+        1,
+        1,
+        &a_dev,
+        &b_dev,
+        &mut y_dev,
+        n_param,
     )?;
 
     stream.synchronize()?;
-    println!("  ✓ Kernel executed");
-    println!();
+    status_done!("Kernel executed");
 
     // ── Step 7: Validate results ─────────────────────────────────────
-    println!("── Step 7: Validating results ─────────────────────────────");
+    step!(7, "Validating results");
     let y_host: Vec<f32> = stream.memcpy_dtov(&y_dev)?;
 
     let mut max_err: f32 = 0.0;
@@ -155,24 +159,26 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!();
     if errors == 0 {
-        println!("╔══════════════════════════════════════════════════════╗");
-        println!("║  ✅ ALL {} ELEMENTS CORRECT                      ║", ARRAY_SIZE);
-        println!("║     Max absolute error: {:.2e}                      ║", max_err);
-        println!("╚══════════════════════════════════════════════════════╝");
+        success_box!(ARRAY_SIZE, max_err);
     } else {
-        println!("  ❌ {} / {} elements had mismatches (max err={:.6})",
-            errors, ARRAY_SIZE, max_err);
+        println!();
+        error_count!(errors, ARRAY_SIZE, max_err);
         std::process::exit(1);
     }
 
     // Sample results
-    println!();
-    println!("Sample results (y = max(sqrt(exp(a)), sqrt(exp(b)))):");
+    sample_header!("y = max(sqrt(exp(a)), sqrt(exp(b)))");
     for &idx in &[0, 250, 500, 750, 999] {
-        println!("  a[{}]={:.2}, b[{}]={:.2} → y = {:.4} (expected {:.4})",
-            idx, a_host[idx], idx, b_host[idx], y_host[idx], y_expected[idx]);
+        sample!(
+            "a[{}]={:.2}, b[{}]={:.2} → y = {:.4} (expected {:.4})",
+            idx,
+            a_host[idx],
+            idx,
+            b_host[idx],
+            y_host[idx],
+            y_expected[idx]
+        );
     }
 
     Ok(())

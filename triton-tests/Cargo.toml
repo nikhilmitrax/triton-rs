@@ -1,13 +1,11 @@
 [package]
-name = "triton-runner"
+name = "triton-tests"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-rust-version.workspace = true
+description = "End-to-end GPU kernel correctness tests for triton-rs"
 
-[[bin]]
-name = "triton-runner"
-path = "src/main.rs"
+# This crate is a test-only crate — it should never be published.
+publish = false
 
 [dependencies]
 triton-core = { path = "../triton-core" }
@@ -15,3 +13,5 @@ triton-dsl-macro = { path = "../triton-dsl-macro" }
 triton-backend = { path = "../triton-backend" }
 cudarc = { workspace = true }
 anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

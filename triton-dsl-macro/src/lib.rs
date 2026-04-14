@@ -1,539 +1,270 @@
 //! # triton-dsl-macro
 //!
-//! Proc-macro crate providing `#[triton_kernel]`, `triton_module!`, and `triton_device!` —
+//! Proc-macro crate providing `#[kernel]` and `#[device_fn]` —
 //! the front-end of the Rust-to-Triton DSL.
 //!
-//! - `#[triton_kernel]` parses a single kernel function (legacy).
-//! - `triton_module! { ... }` parses a block of multiple functions with
-//!   function composition, identifying the `#[kernel(...)]` entry point(s).
-//! - `triton_device! { ... }` defines device-only helper functions that
-//!   can be imported by `triton_module!` via `#[use_triton(crate::path)]`.
+//! - `#[kernel]` marks a function as a GPU kernel entry point and generates
+//!   a launcher struct with JIT compilation and launch capabilities.
+//! - `#[device_fn]` marks a function as a device-only helper that can be
+//!   called from kernels or other device functions.
 
-mod ast_walker;
-mod ir_builder;
-mod mlir_gen;
+mod ir_mapper;
 mod module_parser;
-mod types;
 
 use proc_macro::TokenStream;
-use quote::quote;
-use syn::{parse_macro_input, ItemFn};
+use quote::{format_ident, quote};
+use syn::{ItemFn, parse_macro_input};
 
-use std::collections::HashMap;
-
-use ast_walker::AstWalker;
-use ir_builder::IRBuilder;
-use mlir_gen::MlirGenerator;
-use module_parser::{TritonModule, TritonDevice};
-
-/// Attribute macro that inspects a Triton kernel function.
-///
-/// At compile time it:
-/// 1. Extracts and prints the function signature (name, parameters, types).
-/// 2. Prints the full `syn` AST of the function body statements.
-/// 3. Re-emits the original function unchanged.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use triton_dsl_macro::triton_kernel;
-/// use triton_core::{Tensor, triton};
-///
-/// #[triton_kernel]
-/// fn add_vectors(a: &Tensor, b: &Tensor, c: &mut Tensor, N: usize) {
-///     let pid = triton::program_id(0);
-///     let offset = pid * 128;
-///     let mask = offset < N;
-///     let a_val = triton::load(a + offset, mask);
-///     let b_val = triton::load(b + offset, mask);
-///     let res = a_val + b_val;
-///     triton::store(c + offset, res, mask);
-/// }
-/// ```
 #[proc_macro_attribute]
-pub fn triton_kernel(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn device_fn(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let input_fn = parse_macro_input!(item as ItemFn);
-
-    // ── 1. Extract and print function signature ──────────────────────
+    let ast_builder_expr = ir_mapper::map_function_to_ir(&input_fn);
     let fn_name = &input_fn.sig.ident;
-    eprintln!("══════════════════════════════════════════════════════");
-    eprintln!("  #[triton_kernel] — Parsing kernel: {}", fn_name);
-    eprintln!("══════════════════════════════════════════════════════");
+    let provider_name = format_ident!("__triton_ir_{}", fn_name);
 
-    eprintln!("\n── Function signature ──────────────────────────────");
-    eprintln!("  Name: {}", fn_name);
-    eprintln!("  Parameters:");
-
-    for (i, arg) in input_fn.sig.inputs.iter().enumerate() {
-        match arg {
-            syn::FnArg::Typed(pat_type) => {
-                let pat = &pat_type.pat;
-                let ty = &pat_type.ty;
-                eprintln!("    [{}] {} : {}", i, quote!(#pat), quote!(#ty));
-            }
-            syn::FnArg::Receiver(r) => {
-                eprintln!("    [{}] self ({})", i, quote!(#r));
-            }
-        }
-    }
-
-    if let syn::ReturnType::Type(_, ty) = &input_fn.sig.output {
-        eprintln!("  Return type: {}", quote!(#ty));
-    } else {
-        eprintln!("  Return type: ()");
-    }
-
-    // ── 2. Extract and print the block statements ────────────────────
-    let stmts = &input_fn.block.stmts;
-
-    eprintln!("\n── Block statements (syn AST) ──────────────────────");
-    eprintln!("{:#?}", stmts);
-    eprintln!("════════════════════════════════════════════════════\n");
-
-    // ── 3. Generate MLIR text from the AST ───────────────────────────
-    let mlir_text = MlirGenerator::new(&input_fn).generate();
-
-    eprintln!("── Generated MLIR ──────────────────────────────────");
-    eprintln!("{}", mlir_text);
-    eprintln!("════════════════════════════════════════════════════\n");
-
-    // ── 4. Emit the original function + MLIR constant ────────────────
     let expanded = quote! {
+        // Output the original function inside an allow(dead_code) block to
+        // retain rustc static typing and borrow checking!
+        #[allow(dead_code)]
+        #[inline(always)]
         #input_fn
 
-        /// Auto-generated MLIR text for the kernel above.
-        #[allow(dead_code)]
-        const MLIR: &str = #mlir_text;
+        // Provide the internal AST metadata hook
+        #[allow(non_camel_case_types)]
+        pub struct #provider_name;
+
+        impl ::triton_core::ir::DeviceFnProvider for #provider_name {
+            fn get_triton_ir() -> ::triton_core::ir::FunctionAST {
+                #ast_builder_expr
+            }
+        }
     };
 
     expanded.into()
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-// triton_module! — multi-function block macro with composition support
-// ═══════════════════════════════════════════════════════════════════════
+#[proc_macro_attribute]
+pub fn kernel(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let input_fn = parse_macro_input!(item as ItemFn);
+    let ast_builder_expr = ir_mapper::map_kernel_to_ir(&input_fn);
+    let fn_name = &input_fn.sig.ident;
+    let launcher_name = format_ident!("{}Launcher", fn_name);
 
-/// Block macro that parses multiple Rust functions as a Triton module.
-///
-/// One function must be annotated `#[kernel(...)]` to mark it as the
-/// GPU entry point. The rest are device-only helper functions that the
-/// kernel may call.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use triton_dsl_macro::triton_module;
-///
-/// triton_module! {
-///     fn relu(x: f32) -> f32 {
-///         if x > 0.0 { x } else { 0.0 }
-///     }
-///
-///     #[kernel(BLOCK_SIZE = 128)]
-///     fn my_kernel(a: &Tensor, b: &mut Tensor) {
-///         let pid = triton::program_id(0);
-///     }
-/// }
-/// ```
-#[proc_macro]
-pub fn triton_module(input: TokenStream) -> TokenStream {
-    let module = parse_macro_input!(input as TritonModule);
+    // Extract kernel arguments
+    let kernel_args = module_parser::extract_kernel_args(&input_fn.sig);
+    let num_user_args = kernel_args.len();
 
-    // ── Debug output at compile time ─────────────────────────────────
-    eprintln!("══════════════════════════════════════════════════════");
-    eprintln!("  triton_module! — Parsed module ({} kernel(s))",
-              module.kernels.len());
-    eprintln!("══════════════════════════════════════════════════════");
+    // We assume default grid configuration for this PoC
+    let num_warps = 4i32;
+    let num_stages = 3i32;
 
-    eprintln!("\n── Device functions ({}) ────────────────────────────",
-              module.device_fns.len());
-    for (i, f) in module.device_fns.iter().enumerate() {
-        eprintln!("  [{}] fn {}", i, f.sig.ident);
-        let sig = &f.sig;
-        eprintln!("      sig:  {}", quote!(#sig));
-        eprintln!("      body: {:#?}", f.block.stmts);
-    }
-
-    for (ki, k) in module.kernels.iter().enumerate() {
-        eprintln!("\n── Kernel entry point [{}] ──────────────────────────", ki);
-        eprintln!("  fn {}", k.func.sig.ident);
-        let k_sig = &k.func.sig;
-        eprintln!("  sig:  {}", quote!(#k_sig));
-        eprintln!("  body: {:#?}", k.func.block.stmts);
-
-        eprintln!("\n── Kernel metadata [{}] ─────────────────────────────", ki);
-        for (key, val) in &k.meta.params {
-            eprintln!("  {} = {}", key, quote!(#val));
-        }
-    }
-    eprintln!("════════════════════════════════════════════════════\n");
-
-    // ── Extract #[use_triton(...)] imports ───────────────────────────
-    let mut module = module; // take ownership for mutation
-    let import_paths = extract_use_triton_attrs(&mut module.kernels);
-    let device_mlir = if !import_paths.is_empty() {
-        eprintln!("── use_triton imports: {:?} ──", import_paths);
-        load_device_mlir(&import_paths)
-    } else {
-        String::new()
-    };
-
-    // ── Walk the module AST and generate MLIR ───────────────────────
-    let mut builder = IRBuilder::new();
-    {
-        let empty_constants = HashMap::new();
-        let mut walker = AstWalker::new(&mut builder, empty_constants.clone());
-
-        // Walk device (helper) functions as private (no constants).
-        for f in &module.device_fns {
-            walker.walk_fn(f, false);
-        }
-
-        // Walk each kernel entry point as public (with its own constants).
-        for kernel in &module.kernels {
-            walker.constants = kernel.meta.params.clone();
-            walker.walk_fn(&kernel.func, true);
+    // ── Extract const generic parameters ────────────────────────────
+    let mut const_generic_defs = Vec::new(); // <const BLOCK_SIZE: i32, ...>
+    let mut const_generic_uses = Vec::new(); // <BLOCK_SIZE, ...>
+    for param in &input_fn.sig.generics.params {
+        if let syn::GenericParam::Const(cp) = param {
+            let ident = &cp.ident;
+            let ty = &cp.ty;
+            const_generic_defs.push(quote! { const #ident: #ty });
+            const_generic_uses.push(quote! { #ident });
         }
     }
 
-    let mut mlir_text = builder.finish();
+    let mut param_tokens = Vec::new();
+    let mut push_tokens = Vec::new();
 
-    // ── Inject imported device function MLIR ────────────────────────
-    // Insert the device function definitions right after `module {`.
-    if !device_mlir.is_empty() {
-        mlir_text = mlir_text.replacen(
-            "module {\n",
-            &format!("module {{\n{}\n", device_mlir),
-            1,
-        );
-    }
-
-    eprintln!("── Generated MLIR (via AstWalker) ──────────────────");
-    eprintln!("{}", mlir_text);
-    eprintln!("════════════════════════════════════════════════════\n");
-
-    // ── Emit all functions back + MLIR constant ────────────────────────
-    //
-    // For each kernel function we inject `const` definitions for each
-    // `#[kernel(...)]` parameter so that symbolic names like `BLOCK_SIZE`
-    // are valid Rust identifiers in the re-emitted body.
-    let device_fns = &module.device_fns;
-
-    // Reserved meta-only params that are NOT user constants.
-    let meta_only: std::collections::HashSet<&str> =
-        ["num_warps", "num_stages"].iter().copied().collect();
-
-    // Build kernel function tokens (with injected const definitions).
-    let mut kernel_fn_tokens: Vec<syn::ItemFn> = Vec::new();
-    for kernel in &module.kernels {
-        let mut kernel_fn = kernel.func.clone();
-
-        // Build `const NAME: TYPE = VALUE;` statements for each user constant.
-        let mut const_stmts: Vec<syn::Stmt> = Vec::new();
-        for (name, lit) in &kernel.meta.params {
-            if meta_only.contains(name.as_str()) {
-                continue;
+    for arg in kernel_args {
+        match arg {
+            module_parser::KernelArg::Tensor {
+                name,
+                elem_ty,
+                is_mut,
+            } => {
+                if is_mut {
+                    param_tokens.push(quote! { #name: &mut ::cudarc::driver::CudaSlice<#elem_ty> });
+                } else {
+                    param_tokens.push(quote! { #name: &::cudarc::driver::CudaSlice<#elem_ty> });
+                }
+                push_tokens.push(quote! { builder.arg(#name); });
             }
-            let ident = syn::Ident::new(name, proc_macro2::Span::call_site());
-            let stmt: syn::Stmt = match lit {
-                syn::Lit::Int(int_lit) => {
-                    let val: i32 = int_lit.base10_parse().unwrap_or(0);
-                    syn::parse_quote! {
-                        #[allow(non_snake_case, dead_code)]
-                        const #ident: i32 = #val;
-                    }
-                }
-                syn::Lit::Float(float_lit) => {
-                    let val: f32 = float_lit.base10_parse().unwrap_or(0.0);
-                    syn::parse_quote! {
-                        #[allow(non_snake_case, dead_code)]
-                        const #ident: f32 = #val;
-                    }
-                }
-                _ => continue,
-            };
-            const_stmts.push(stmt);
+            module_parser::KernelArg::Scalar { name, ty } => {
+                param_tokens.push(quote! { #name: #ty });
+                push_tokens.push(quote! { builder.arg(&#name); });
+            }
         }
-
-        // Prepend const definitions to the kernel function body.
-        let original_stmts = kernel_fn.block.stmts.clone();
-        kernel_fn.block.stmts = const_stmts;
-        kernel_fn.block.stmts.extend(original_stmts);
-
-        kernel_fn_tokens.push(kernel_fn);
     }
 
-    // Use the first kernel's metadata for backward-compatible module-level
-    // constants (MLIR, NUM_WARPS, NUM_STAGES).
-    let first_kernel = &module.kernels[0];
-    let num_warps = first_kernel.meta.num_warps() as i32;
-    let num_stages = first_kernel.meta.num_stages() as i32;
-
-    // ── Generate a launcher struct per kernel ────────────────────────────
-    let launcher_tokens: Vec<proc_macro2::TokenStream> = module
-        .kernels
-        .iter()
-        .map(|k| module_parser::generate_single_launcher_tokens(k, &mlir_text))
-        .collect();
-
+    // ── Build the generic launcher struct and impl ───────────────────
+    // When const_generic_defs is empty, this degrades to the non-generic form.
     let expanded = quote! {
-        #(#device_fns)*
-        #(#kernel_fn_tokens)*
-
-        /// Auto-generated MLIR text for this triton module.
+        // Output the original function inside an allow(dead_code) block
         #[allow(dead_code)]
-        const MLIR: &str = #mlir_text;
+        #[inline(always)]
+        #input_fn
 
-        /// Number of warps configured for the first kernel (from `#[kernel(...)]`).
-        #[allow(dead_code)]
-        const NUM_WARPS: i32 = #num_warps;
+        // Provide the Launch structure which can be used to JIT compile the payload
+        pub struct #launcher_name< #(#const_generic_defs),* >;
 
-        /// Number of pipeline stages configured for the first kernel (from `#[kernel(...)]`).
-        #[allow(dead_code)]
-        const NUM_STAGES: i32 = #num_stages;
+        impl< #(#const_generic_defs),* > #launcher_name< #(#const_generic_uses),* > {
+            pub const NUM_WARPS: i32 = #num_warps;
+            pub const NUM_STAGES: i32 = #num_stages;
+            pub const NUM_USER_ARGS: usize = #num_user_args;
+            const SCRATCH_BUF_SIZE: usize = 1024 * 1024;
 
-        #(#launcher_tokens)*
+            /// Build the Triton AST dynamically
+            pub fn compile() -> ::triton_core::ir::KernelAST {
+                #ast_builder_expr
+            }
+
+            /// Generates the dynamically compiled PTX
+            pub fn compile_ptx() -> ::std::result::Result<::std::string::String, ::triton_backend::TritonError> {
+                let ast = Self::compile();
+                let compiler = ::triton_backend::ir_compiler::MlirCompiler::new();
+                let mlir = compiler.compile(&ast);
+                let cc = ::triton_backend::detect_compute_capability();
+
+                let result = ::triton_backend::compile_triton_mlir(
+                    &mlir,
+                    Self::NUM_WARPS,
+                    Self::NUM_STAGES,
+                    cc,
+                )?;
+                ::std::result::Result::Ok(result.ptx)
+            }
+
+            fn count_ptx_params(ptx: &str, kernel_name: &str) -> ::std::option::Option<usize> {
+                let entry_marker = ::std::format!(".entry {}", kernel_name);
+                let entry_pos = ptx.find(&entry_marker)?;
+                let params_start = ptx[entry_pos..].find('(')? + entry_pos;
+                let params_end = ptx[params_start..].find(')')? + params_start;
+                let params_block = &ptx[params_start + 1..params_end];
+                ::std::option::Option::Some(params_block.matches(".param").count())
+            }
+            /// JIT Compiler Launch Hook
+            pub fn launch(
+                stream: &::std::sync::Arc<::cudarc::driver::CudaStream>,
+                grid_x: u32,
+                grid_y: u32,
+                grid_z: u32,
+                #(#param_tokens),*
+            ) -> ::std::result::Result<(), ::cudarc::driver::DriverError> {
+                use ::cudarc::driver::PushKernelArg as _;
+
+                // 1. Build AST -> Generate MLIR -> Generate PTX
+                let ast = Self::compile();
+                let compiler = ::triton_backend::ir_compiler::MlirCompiler::new();
+                let mlir = compiler.compile(&ast);
+                let cc = ::triton_backend::detect_compute_capability();
+
+                // 2. We use compile_or_get to leverage the in-memory cache
+                let compiled = ::triton_backend::compile_or_get(
+                    &mlir, Self::NUM_WARPS, Self::NUM_STAGES, cc
+                ).map_err(|_e| ::cudarc::driver::DriverError(
+                    ::cudarc::driver::sys::cudaError_enum::CUDA_ERROR_UNKNOWN
+                ))?;
+
+                // 3. Load the PTX module via cudarc
+                let ptx = ::cudarc::nvrtc::Ptx::from_src(compiled.ptx.clone());
+                let module = stream.context().load_module(ptx)?;
+                let func = module.load_function(&compiled.kernel_name)?;
+
+                // 4. Scratch buffer detection
+                let total_ptx_params = Self::count_ptx_params(
+                    &compiled.ptx, &compiled.kernel_name,
+                ).unwrap_or(Self::NUM_USER_ARGS);
+                let num_scratch = total_ptx_params.saturating_sub(Self::NUM_USER_ARGS);
+
+                let mut scratch_bufs: ::std::vec::Vec<::cudarc::driver::CudaSlice<u8>> =
+                    ::std::vec::Vec::with_capacity(num_scratch);
+                for _i in 0..num_scratch {
+                    scratch_bufs.push(stream.alloc_zeros::<u8>(Self::SCRATCH_BUF_SIZE)?);
+                }
+
+                // 5. Config and Launch
+                let config = ::cudarc::driver::LaunchConfig {
+                    grid_dim: (grid_x, grid_y, grid_z),
+                    block_dim: (Self::NUM_WARPS as u32 * 32, 1, 1),
+                    shared_mem_bytes: compiled.shared_mem_bytes,
+                };
+
+                unsafe {
+                    let mut builder = stream.launch_builder(&func);
+                    #(#push_tokens)*
+                    for scratch in &scratch_bufs {
+                        builder.arg(scratch);
+                    }
+                    builder.launch(config)?;
+                }
+
+                ::std::result::Result::Ok(())
+            }
+
+            /// Launch with custom `num_warps` / `num_stages` (used by autotune).
+            ///
+            /// Identical to [`launch`], but the warp count and pipeline stage
+            /// count are provided at runtime instead of using the compiled-in
+            /// defaults.
+            pub fn launch_with_config(
+                stream: &::std::sync::Arc<::cudarc::driver::CudaStream>,
+                grid_x: u32,
+                grid_y: u32,
+                grid_z: u32,
+                num_warps: i32,
+                num_stages: i32,
+                #(#param_tokens),*
+            ) -> ::std::result::Result<(), ::cudarc::driver::DriverError> {
+                use ::cudarc::driver::PushKernelArg as _;
+
+                // 1. Build AST -> Generate MLIR -> Generate PTX
+                let ast = Self::compile();
+                let compiler = ::triton_backend::ir_compiler::MlirCompiler::new();
+                let mlir = compiler.compile(&ast);
+                let cc = ::triton_backend::detect_compute_capability();
+
+                // 2. Use compile_or_get with the provided warps/stages
+                let compiled = ::triton_backend::compile_or_get(
+                    &mlir, num_warps, num_stages, cc
+                ).map_err(|_e| ::cudarc::driver::DriverError(
+                    ::cudarc::driver::sys::cudaError_enum::CUDA_ERROR_UNKNOWN
+                ))?;
+
+                // 3. Load the PTX module via cudarc
+                let ptx = ::cudarc::nvrtc::Ptx::from_src(compiled.ptx.clone());
+                let module = stream.context().load_module(ptx)?;
+                let func = module.load_function(&compiled.kernel_name)?;
+
+                // 4. Scratch buffer detection
+                let total_ptx_params = Self::count_ptx_params(
+                    &compiled.ptx, &compiled.kernel_name,
+                ).unwrap_or(Self::NUM_USER_ARGS);
+                let num_scratch = total_ptx_params.saturating_sub(Self::NUM_USER_ARGS);
+
+                let mut scratch_bufs: ::std::vec::Vec<::cudarc::driver::CudaSlice<u8>> =
+                    ::std::vec::Vec::with_capacity(num_scratch);
+                for _i in 0..num_scratch {
+                    scratch_bufs.push(stream.alloc_zeros::<u8>(Self::SCRATCH_BUF_SIZE)?);
+                }
+
+                // 5. Config and Launch — uses provided num_warps for block_dim
+                let config = ::cudarc::driver::LaunchConfig {
+                    grid_dim: (grid_x, grid_y, grid_z),
+                    block_dim: (num_warps as u32 * 32, 1, 1),
+                    shared_mem_bytes: compiled.shared_mem_bytes,
+                };
+
+                unsafe {
+                    let mut builder = stream.launch_builder(&func);
+                    #(#push_tokens)*
+                    for scratch in &scratch_bufs {
+                        builder.arg(scratch);
+                    }
+                    builder.launch(config)?;
+                }
+
+                ::std::result::Result::Ok(())
+            }
+        }
     };
 
     expanded.into()
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// #[use_triton] helper — reads cached device MLIR from $OUT_DIR
-// ═══════════════════════════════════════════════════════════════════════
-
-/// Extract `#[use_triton(crate::path::to::module)]` attributes from the
-/// first kernel's attributes (or any function's attributes).
-///
-/// Returns a list of module path strings and strips the attributes.
-fn extract_use_triton_attrs(kernels: &mut [module_parser::KernelFunction]) -> Vec<String> {
-    let mut paths = Vec::new();
-
-    for kernel in kernels.iter_mut() {
-        let mut to_remove = Vec::new();
-        for (i, attr) in kernel.func.attrs.iter().enumerate() {
-            if attr.path().is_ident("use_triton") {
-                // Parse the attribute argument as a path.
-                if let Ok(meta) = attr.meta.require_list() {
-                    let path_str = meta.tokens.to_string().replace(' ', "");
-                    paths.push(path_str);
-                    to_remove.push(i);
-                }
-            }
-        }
-        // Remove in reverse order to preserve indices.
-        for i in to_remove.into_iter().rev() {
-            kernel.func.attrs.remove(i);
-        }
-    }
-
-    paths
-}
-
-/// Read device function MLIR from cached files in `$OUT_DIR` and return
-/// the concatenated MLIR text (just the function definitions, no module wrapper).
-///
-/// Tries three strategies:
-/// 1. Module-path-keyed file (e.g. `crate_device_activations.mlir`)
-/// 2. Last segment as function name (e.g. `silu.mlir`)
-/// 3. Scan all `.mlir` files in the cache directory
-fn load_device_mlir(import_paths: &[String]) -> String {
-    let out_dir = std::env::var("OUT_DIR").unwrap_or_default();
-    let cache_dir = format!("{}/triton_device", out_dir);
-    let mut device_mlir = String::new();
-
-    for path in import_paths {
-        // Strategy 1: module-path-keyed file
-        let cache_path = module_parser::device_mlir_cache_path(path, &out_dir);
-        if let Ok(mlir) = std::fs::read_to_string(&cache_path) {
-            eprintln!("── use_triton: loaded device MLIR from {} ──", cache_path);
-            device_mlir.push_str(&mlir);
-            device_mlir.push('\n');
-            continue;
-        }
-
-        // Strategy 2: last segment as function name
-        let last_segment = path.rsplit("::").next().unwrap_or(path);
-        let fn_path = format!("{}/{}.mlir", cache_dir, last_segment);
-        if let Ok(mlir) = std::fs::read_to_string(&fn_path) {
-            eprintln!("── use_triton: loaded device MLIR from {} ──", fn_path);
-            device_mlir.push_str(&mlir);
-            device_mlir.push('\n');
-            continue;
-        }
-
-        eprintln!("── use_triton: WARNING — could not find MLIR for '{}' ──", path);
-        eprintln!("   Tried: {}", cache_path);
-        eprintln!("   Tried: {}", fn_path);
-        eprintln!("   Ensure the crate containing `triton_device!` for '{}' is compiled first.", path);
-    }
-
-    device_mlir
-}
-
-// ═══════════════════════════════════════════════════════════════════════
-// triton_device! — device function library macro
-// ═══════════════════════════════════════════════════════════════════════
-
-/// Block macro that defines device-only helper functions for Triton.
-///
-/// These functions are walked through `AstWalker` to generate MLIR,
-/// which is cached to `$OUT_DIR/triton_device/` for consumption by
-/// `triton_module!` via `#[use_triton(crate::path)]`.
-///
-/// Optional `#[constants(BLOCK_M = 64)]` attribute injects compile-time
-/// constants (available both to Rust type-checking and MLIR generation).
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use triton_dsl_macro::triton_device;
-/// use triton_core::{Tensor, triton};
-///
-/// triton_device! {
-///     fn silu(x: Tensor<f32>) -> Tensor<f32> {
-///         x * triton::sigmoid(x)
-///     }
-/// }
-/// ```
-#[proc_macro]
-pub fn triton_device(input: TokenStream) -> TokenStream {
-    let device = parse_macro_input!(input as TritonDevice);
-
-    // ── Debug output at compile time ─────────────────────────────────
-    eprintln!("══════════════════════════════════════════════════════");
-    eprintln!("  triton_device! — Parsed {} device function(s)",
-              device.device_fns.len());
-    eprintln!("══════════════════════════════════════════════════════");
-
-    for (i, f) in device.device_fns.iter().enumerate() {
-        eprintln!("  [{}] fn {}", i, f.sig.ident);
-    }
-    if !device.constants.is_empty() {
-        eprintln!("  constants: {:?}", device.constants.keys().collect::<Vec<_>>());
-    }
-
-    // ── Walk device functions and generate MLIR ──────────────────────
-    let mut builder = IRBuilder::new();
-    {
-        let mut walker = AstWalker::new(&mut builder, device.constants.clone());
-        for f in &device.device_fns {
-            walker.walk_fn(f, false);
-        }
-    }
-    let mlir_text = builder.finish();
-
-    eprintln!("── Generated device MLIR ────────────────────────────");
-    eprintln!("{}", mlir_text);
-    eprintln!("════════════════════════════════════════════════════\n");
-
-    // ── Extract just the function bodies (strip module { ... } wrapper) ──
-    // The MLIR text looks like:
-    //   module {
-    //     tt.func private @silu(...) {
-    //       ...
-    //     }
-    //   }
-    // We want just the tt.func definitions for inclusion in other modules.
-    let device_fn_mlir = extract_func_bodies(&mlir_text);
-
-    // ── Write to $OUT_DIR for consumption by #[use_triton] ────────────
-    if let Ok(out_dir) = std::env::var("OUT_DIR") {
-        // Compute a cache path. For now we derive from the first fn name.
-        // In practice, the consumer uses the Rust module path.
-        // We write to multiple paths: one per function name and one for
-        // the module (via the source file name from the span, if available).
-        let cache_dir = format!("{}/triton_device", out_dir);
-        let _ = std::fs::create_dir_all(&cache_dir);
-
-        // Write individual function MLIR files.
-        for f in &device.device_fns {
-            let fn_name = f.sig.ident.to_string();
-            let fn_path = format!("{}/{}.mlir", cache_dir, fn_name);
-            eprintln!("  Writing device fn MLIR to: {}", fn_path);
-            let _ = std::fs::write(&fn_path, &device_fn_mlir);
-        }
-    }
-
-    // ── Emit Rust functions with injected constants ──────────────────
-    // Reserved meta-only params.
-    let meta_only: std::collections::HashSet<&str> =
-        ["num_warps", "num_stages"].iter().copied().collect();
-
-    let mut fn_tokens: Vec<syn::ItemFn> = Vec::new();
-    for f in &device.device_fns {
-        let mut func = f.clone();
-
-        // Inject const definitions for constants.
-        let mut const_stmts: Vec<syn::Stmt> = Vec::new();
-        for (name, lit) in &device.constants {
-            if meta_only.contains(name.as_str()) {
-                continue;
-            }
-            let ident = syn::Ident::new(name, proc_macro2::Span::call_site());
-            let stmt: syn::Stmt = match lit {
-                syn::Lit::Int(int_lit) => {
-                    let val: i32 = int_lit.base10_parse().unwrap_or(0);
-                    syn::parse_quote! {
-                        #[allow(non_snake_case, dead_code)]
-                        const #ident: i32 = #val;
-                    }
-                }
-                syn::Lit::Float(float_lit) => {
-                    let val: f32 = float_lit.base10_parse().unwrap_or(0.0);
-                    syn::parse_quote! {
-                        #[allow(non_snake_case, dead_code)]
-                        const #ident: f32 = #val;
-                    }
-                }
-                _ => continue,
-            };
-            const_stmts.push(stmt);
-        }
-
-        if !const_stmts.is_empty() {
-            let original_stmts = func.block.stmts.clone();
-            func.block.stmts = const_stmts;
-            func.block.stmts.extend(original_stmts);
-        }
-
-        fn_tokens.push(func);
-    }
-
-    let expanded = quote! {
-        #(#fn_tokens)*
-
-        /// Auto-generated MLIR text for these device functions.
-        #[allow(dead_code)]
-        const DEVICE_MLIR: &str = #device_fn_mlir;
-    };
-
-    expanded.into()
-}
-
-/// Extract function bodies from a complete MLIR module string.
-///
-/// Strips the `module { ... }\n` wrapper and returns just the
-/// indented `tt.func` definitions.
-fn extract_func_bodies(mlir_text: &str) -> String {
-    let lines: Vec<&str> = mlir_text.lines().collect();
-    let mut result = Vec::new();
-    let mut inside = false;
-
-    for line in &lines {
-        let trimmed = line.trim();
-        if trimmed == "module {" {
-            inside = true;
-            continue;
-        }
-        if trimmed == "}" && inside {
-            // End of module — stop.
-            break;
-        }
-        if inside {
-            result.push(*line);
-        }
-    }
-
-    result.join("\n")
 }
