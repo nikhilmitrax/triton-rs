@@ -2,10 +2,12 @@
 //!
 //! Placeholder types and dummy functions for the Triton DSL.
 //! These allow user-written kernel functions to type-check in Rust
-//! while the `#[triton_kernel]` proc-macro inspects the AST.
+//! while the `#[kernel]` and `#[device_fn]` proc-macros inspect the AST.
 
 use std::marker::PhantomData;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Rem, Shl, Shr, Sub};
+
+pub mod ir;
 
 // ── Placeholder f16 type ─────────────────────────────────────────────
 
@@ -48,6 +50,84 @@ impl<T> Tensor<T> {
         Tensor(PhantomData)
     }
 
+    /// Dummy reshape — reinterprets the tensor with new dimensions.
+    ///
+    /// The product of the new dimensions must equal the product of the
+    /// original dimensions. This is validated at compile time by the
+    /// MLIR compiler.
+    ///
+    /// General form accepting any number of dimensions:
+    /// ```ignore
+    /// let matrix = flat_vec.reshape(&[16, 16]);
+    /// let cube = flat_vec.reshape(&[4, 4, 16]);
+    /// ```
+    ///
+    /// Maps to `tt.reshape` in MLIR.
+    pub fn reshape(&self, _shape: &[i32]) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Convenience: reshape to a 1-D tensor.
+    ///
+    /// ```ignore
+    /// let flat = matrix.reshape_to_1d(256);
+    /// ```
+    pub fn reshape_to_1d(&self, _d0: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Convenience: reshape to a 2-D tensor.
+    ///
+    /// ```ignore
+    /// let matrix = flat_vec.reshape_to_2d(16, 16);
+    /// ```
+    pub fn reshape_to_2d(&self, _d0: i32, _d1: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Convenience: reshape to a 3-D tensor.
+    ///
+    /// ```ignore
+    /// let cube = flat_vec.reshape_to_3d(4, 4, 16);
+    /// ```
+    pub fn reshape_to_3d(&self, _d0: i32, _d1: i32, _d2: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy permute — reorders dimensions of the tensor.
+    ///
+    /// The permutation must be a valid reordering of `0..ndim`.
+    /// This is validated at compile time by the MLIR compiler.
+    ///
+    /// General form accepting any number of axes:
+    /// ```ignore
+    /// let transposed = matrix.permute(&[1, 0]);
+    /// let reordered = cube.permute(&[2, 0, 1]);
+    /// ```
+    ///
+    /// Maps to `tt.trans` with an explicit `order` attribute in MLIR.
+    pub fn permute(&self, _order: &[i32]) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Convenience: permute a 2-D tensor.
+    ///
+    /// ```ignore
+    /// let transposed = matrix.permute_2d(1, 0);
+    /// ```
+    pub fn permute_2d(&self, _d0: i32, _d1: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Convenience: permute a 3-D tensor.
+    ///
+    /// ```ignore
+    /// let reordered = cube.permute_3d(2, 0, 1);
+    /// ```
+    pub fn permute_3d(&self, _d0: i32, _d1: i32, _d2: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
     /// Dummy cast — converts element type from `T` to `U`.
     ///
     /// Maps to `arith.sitofp`, `arith.fptosi`, `arith.truncf`, or
@@ -68,156 +148,232 @@ impl<T> Default for Tensor<T> {
 // &Tensor<T> + i32 → Tensor<T>  (pointer offset by int)
 impl<T> Add<i32> for &Tensor<T> {
     type Output = Tensor<T>;
-    fn add(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // &Tensor<T> + Tensor<U> → Tensor<T>  (pointer offset by tensor of offsets / element-wise)
 impl<T, U> Add<Tensor<U>> for &Tensor<T> {
     type Output = Tensor<T>;
-    fn add(self, _rhs: Tensor<U>) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: Tensor<U>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // &Tensor<T> + usize → usize  (legacy compat)
 impl<T> Add<usize> for &Tensor<T> {
     type Output = usize;
-    fn add(self, rhs: usize) -> usize { rhs }
+    fn add(self, rhs: usize) -> usize {
+        rhs
+    }
 }
 
 // &mut Tensor<T> + i32 → Tensor<T>
 impl<T> Add<i32> for &mut Tensor<T> {
     type Output = Tensor<T>;
-    fn add(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // &mut Tensor<T> + Tensor<U> → Tensor<T>
 impl<T, U> Add<Tensor<U>> for &mut Tensor<T> {
     type Output = Tensor<T>;
-    fn add(self, _rhs: Tensor<U>) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: Tensor<U>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // &mut Tensor<T> + usize → usize  (legacy compat)
 impl<T> Add<usize> for &mut Tensor<T> {
     type Output = usize;
-    fn add(self, rhs: usize) -> usize { rhs }
+    fn add(self, rhs: usize) -> usize {
+        rhs
+    }
 }
 
 // Tensor<T> + Tensor<U> → Tensor<T>  (element-wise / cross-type)
 impl<T, U> Add<Tensor<U>> for Tensor<T> {
     type Output = Tensor<T>;
-    fn add(self, _rhs: Tensor<U>) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: Tensor<U>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> + i32 → Tensor<T>
 impl<T> Add<i32> for Tensor<T> {
     type Output = Tensor<T>;
-    fn add(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // i32 + Tensor<T> → Tensor<T>
 impl<T> Add<Tensor<T>> for i32 {
     type Output = Tensor<T>;
-    fn add(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> + f32 → Tensor<T>
 impl<T> Add<f32> for Tensor<T> {
     type Output = Tensor<T>;
-    fn add(self, _rhs: f32) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: f32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // f32 + Tensor<T> → Tensor<T>
 impl<T> Add<Tensor<T>> for f32 {
     type Output = Tensor<T>;
-    fn add(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn add(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> * i32 → Tensor<T>
 impl<T> Mul<i32> for Tensor<T> {
     type Output = Tensor<T>;
-    fn mul(self, _rhs: i32) -> Tensor<T> { Tensor(PhantomData) }
+    fn mul(self, _rhs: i32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // i32 * Tensor<T> → Tensor<T>
 impl<T> Mul<Tensor<T>> for i32 {
     type Output = Tensor<T>;
-    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> * f32 → Tensor<T>
 impl<T> Mul<f32> for Tensor<T> {
     type Output = Tensor<T>;
-    fn mul(self, _rhs: f32) -> Tensor<T> { Tensor(PhantomData) }
+    fn mul(self, _rhs: f32) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // f32 * Tensor<T> → Tensor<T>
 impl<T> Mul<Tensor<T>> for f32 {
     type Output = Tensor<T>;
-    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> * Tensor<T> → Tensor<T>
 impl<T> Mul for Tensor<T> {
     type Output = Tensor<T>;
-    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn mul(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> - Tensor<T> → Tensor<T>
 impl<T> Sub for Tensor<T> {
     type Output = Tensor<T>;
-    fn sub(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn sub(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> / Tensor<T> → Tensor<T>
 impl<T> Div for Tensor<T> {
     type Output = Tensor<T>;
-    fn div(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn div(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> % Tensor<T> → Tensor<T>
 impl<T> Rem for Tensor<T> {
     type Output = Tensor<T>;
-    fn rem(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn rem(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> & Tensor<T> → Tensor<T>
 impl<T> BitAnd for Tensor<T> {
     type Output = Tensor<T>;
-    fn bitand(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn bitand(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> | Tensor<T> → Tensor<T>
 impl<T> BitOr for Tensor<T> {
     type Output = Tensor<T>;
-    fn bitor(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn bitor(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> ^ Tensor<T> → Tensor<T>
 impl<T> BitXor for Tensor<T> {
     type Output = Tensor<T>;
-    fn bitxor(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn bitxor(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> << Tensor<T> → Tensor<T>
 impl<T> Shl for Tensor<T> {
     type Output = Tensor<T>;
-    fn shl(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn shl(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // Tensor<T> >> Tensor<T> → Tensor<T>
 impl<T> Shr for Tensor<T> {
     type Output = Tensor<T>;
-    fn shr(self, _rhs: Tensor<T>) -> Tensor<T> { Tensor(PhantomData) }
+    fn shr(self, _rhs: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
 }
 
 // ── Comparison ops (for mask generation) ─────────────────────────────
 
 // Tensor<T> < i32  (and other comparisons)
 impl<T> PartialEq<i32> for Tensor<T> {
-    fn eq(&self, _other: &i32) -> bool { false }
+    fn eq(&self, _other: &i32) -> bool {
+        false
+    }
 }
 
 impl<T> PartialOrd<i32> for Tensor<T> {
     fn partial_cmp(&self, _other: &i32) -> Option<std::cmp::Ordering> {
+        Some(std::cmp::Ordering::Less)
+    }
+}
+
+// Tensor<T> < f32  (and other comparisons with float scalars)
+impl<T> PartialEq<f32> for Tensor<T> {
+    fn eq(&self, _other: &f32) -> bool {
+        false
+    }
+}
+
+impl<T> PartialOrd<f32> for Tensor<T> {
+    fn partial_cmp(&self, _other: &f32) -> Option<std::cmp::Ordering> {
+        Some(std::cmp::Ordering::Less)
+    }
+}
+
+// Tensor<T> < Tensor<T>  (tensor-tensor comparisons)
+impl<T> PartialEq for Tensor<T> {
+    fn eq(&self, _other: &Tensor<T>) -> bool {
+        false
+    }
+}
+
+impl<T> PartialOrd for Tensor<T> {
+    fn partial_cmp(&self, _other: &Tensor<T>) -> Option<std::cmp::Ordering> {
         Some(std::cmp::Ordering::Less)
     }
 }
@@ -327,6 +483,21 @@ pub mod triton {
         Tensor(PhantomData)
     }
 
+    /// Dummy minimum: element-wise minimum of two tensors.
+    pub fn minimum<T>(_a: Tensor<T>, _b: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy abs: element-wise absolute value.
+    pub fn abs<T>(_x: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy floor_div: element-wise floor division.
+    pub fn floor_div<T>(_a: Tensor<T>, _b: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
     /// Dummy where: element-wise selection based on a condition mask.
     ///
     /// Named `where_` because `where` is a Rust keyword. The proc-macro
@@ -372,4 +543,14 @@ pub mod triton {
     pub fn atomic_max<T>(_ptr: Tensor<T>, _val: Tensor<T>, _mask: bool) -> Tensor<T> {
         Tensor(PhantomData)
     }
+
+    /// Explicit memory barrier — synchronizes all threads in the block.
+    ///
+    /// Maps directly to `gpu.barrier` in MLIR. Use this to enforce
+    /// memory access ordering across threads when writing complex
+    /// shared-memory loops where automatic MLIR synchronization
+    /// passes might fall short.
+    ///
+    /// Equivalent to `tl.debug_barrier()` in Python Triton.
+    pub fn debug_barrier() {}
 }

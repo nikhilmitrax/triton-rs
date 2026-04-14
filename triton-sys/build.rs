@@ -15,7 +15,6 @@
 ///
 /// Legacy env vars (`LLVM_BUILD_DIR`, `TRITON_INSTALL_DIR`, `TRITON_SRC_DIR`) are
 /// also accepted as fallbacks for backward compatibility.
-
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,12 +46,21 @@ fn main() {
     let triton_include = format!("{}/include", triton_install);
 
     // ── Validate paths ───────────────────────────────────────────────
-    validate_path(&llvm_include, "LLVM include",
-        "Run `just build-prereqs` or set TRITON_RS_LLVM_DIR");
-    validate_path(&triton_include, "Triton install include",
-        "Run `just build-prereqs` or set TRITON_RS_TRITON_INSTALL_DIR");
-    validate_path(&triton_build, "Triton build",
-        "Run `just build-prereqs` or set TRITON_RS_TRITON_BUILD_DIR");
+    validate_path(
+        &llvm_include,
+        "LLVM include",
+        "Run `just build-prereqs` or set TRITON_RS_LLVM_DIR",
+    );
+    validate_path(
+        &triton_include,
+        "Triton install include",
+        "Run `just build-prereqs` or set TRITON_RS_TRITON_INSTALL_DIR",
+    );
+    validate_path(
+        &triton_build,
+        "Triton build",
+        "Run `just build-prereqs` or set TRITON_RS_TRITON_BUILD_DIR",
+    );
 
     // ── Resolve Triton source root (for third_party includes) ────────
     // The build dir is typically <triton_src>/build, so the source root
@@ -76,8 +84,8 @@ fn main() {
         // Third party nvidia specifically
         .include(format!("{}/third_party/nvidia/include", triton_src))
         .include(format!("{}/third_party/nvidia/include", triton_build))
-        .include(workspace_dir)  // For "triton-sys/include/triton_bridge.h"
-        .flag("-fno-rtti")       // Match Triton's build flags
+        .include(workspace_dir) // For "triton-sys/include/triton_bridge.h"
+        .flag("-fno-rtti") // Match Triton's build flags
         .flag("-Wno-unused-parameter")
         .flag("-Wno-covered-switch-default")
         .flag("-Wno-comment");
@@ -93,7 +101,10 @@ fn main() {
         ("TritonGPUIR", "lib/Dialect/TritonGPU/IR"),
         ("TritonGPUTransforms", "lib/Dialect/TritonGPU/Transforms"),
         ("TritonNvidiaGPUIR", "lib/Dialect/TritonNvidiaGPU/IR"),
-        ("TritonNvidiaGPUTransforms", "lib/Dialect/TritonNvidiaGPU/Transforms"),
+        (
+            "TritonNvidiaGPUTransforms",
+            "lib/Dialect/TritonNvidiaGPU/Transforms",
+        ),
         ("TritonToTritonGPU", "lib/Conversion/TritonToTritonGPU"),
         ("TritonGPUToLLVM", "lib/Conversion/TritonGPUToLLVM"),
         ("TritonLLVMIR", "lib/Target/LLVMIR"),
@@ -103,13 +114,17 @@ fn main() {
         ("GluonTransforms", "lib/Dialect/Gluon/Transforms"),
         // Instrument dialect (dependency)
         ("TritonInstrumentIR", "lib/Dialect/TritonInstrument/IR"),
-        ("TritonInstrumentTransforms", "lib/Dialect/TritonInstrument/Transforms"),
-        ("TritonInstrumentToLLVM", "lib/Conversion/TritonInstrumentToLLVM"),
+        (
+            "TritonInstrumentTransforms",
+            "lib/Dialect/TritonInstrument/Transforms",
+        ),
+        (
+            "TritonInstrumentToLLVM",
+            "lib/Conversion/TritonInstrumentToLLVM",
+        ),
     ];
 
-    let third_party_obj_libs = [
-        ("f2reduce", "third_party/f2reduce"),
-    ];
+    let third_party_obj_libs = [("f2reduce", "third_party/f2reduce")];
 
     let nvidia_obj_libs = [
         ("TritonNVIDIAGPUToLLVM", "lib/TritonNVIDIAGPUToLLVM"),
@@ -123,18 +138,12 @@ fn main() {
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
 
     for (lib_name, subdir) in &triton_obj_libs {
-        let obj_dir = format!(
-            "{}/{}/CMakeFiles/{}.dir",
-            triton_build, subdir, lib_name
-        );
+        let obj_dir = format!("{}/{}/CMakeFiles/{}.dir", triton_build, subdir, lib_name);
         create_archive_from_objects(&ar, &out_dir, lib_name, &obj_dir);
     }
 
     for (lib_name, subdir) in &third_party_obj_libs {
-        let obj_dir = format!(
-            "{}/{}/CMakeFiles/{}.dir",
-            triton_build, subdir, lib_name
-        );
+        let obj_dir = format!("{}/{}/CMakeFiles/{}.dir", triton_build, subdir, lib_name);
         create_archive_from_objects(&ar, &out_dir, lib_name, &obj_dir);
     }
 
@@ -182,19 +191,39 @@ fn main() {
         .args([
             "--link-static",
             "--libs",
-            "core", "support", "nativecodegen", "nvptxcodegen",
-            "target", "mc", "passes", "irreader", "analysis",
-            "transformutils", "scalaropts", "instcombine", "codegen",
-            "bitwriter", "bitreader", "asmparser", "mcparser",
-            "binaryformat", "remarks", "demangle", "targetparser",
-            "profiledata", "debuginfodwarf", "object",
+            "core",
+            "support",
+            "nativecodegen",
+            "nvptxcodegen",
+            "target",
+            "mc",
+            "passes",
+            "irreader",
+            "analysis",
+            "transformutils",
+            "scalaropts",
+            "instcombine",
+            "codegen",
+            "bitwriter",
+            "bitreader",
+            "asmparser",
+            "mcparser",
+            "binaryformat",
+            "remarks",
+            "demangle",
+            "targetparser",
+            "profiledata",
+            "debuginfodwarf",
+            "object",
         ])
         .output()
-        .unwrap_or_else(|e| panic!(
-            "Failed to run llvm-config at {}. \
+        .unwrap_or_else(|e| {
+            panic!(
+                "Failed to run llvm-config at {}. \
              Run `just build-prereqs` or set TRITON_RS_LLVM_DIR. Error: {}",
-            llvm_config, e
-        ));
+                llvm_config, e
+            )
+        });
 
     if !output.status.success() {
         panic!(
@@ -283,7 +312,10 @@ fn resolve_triton_build_dir(workspace_dir: &Path) -> String {
         return format!("{}/build", expand_tilde(&val));
     }
     // 3. Default
-    workspace_dir.join("vendor/triton/build").display().to_string()
+    workspace_dir
+        .join("vendor/triton/build")
+        .display()
+        .to_string()
 }
 
 /// Resolve the Triton source root (for third_party include paths).
@@ -332,7 +364,9 @@ fn validate_path(path: &str, description: &str, hint: &str) {
     assert!(
         Path::new(path).exists(),
         "\n\n{} not found at: {}\n\n  → {}\n",
-        description, path, hint
+        description,
+        path,
+        hint
     );
 }
 
@@ -350,7 +384,10 @@ fn expand_tilde(path: &str) -> String {
 fn create_archive_from_objects(ar: &str, out_dir: &Path, lib_name: &str, obj_dir: &str) {
     let obj_path = Path::new(obj_dir);
     if !obj_path.exists() {
-        eprintln!("cargo:warning=Triton object dir not found: {} (skipping {})", obj_dir, lib_name);
+        eprintln!(
+            "cargo:warning=Triton object dir not found: {} (skipping {})",
+            obj_dir, lib_name
+        );
         return;
     }
 
@@ -358,7 +395,10 @@ fn create_archive_from_objects(ar: &str, out_dir: &Path, lib_name: &str, obj_dir
     collect_object_files(obj_path, &mut obj_files);
 
     if obj_files.is_empty() {
-        eprintln!("cargo:warning=No object files found in {} for {}", obj_dir, lib_name);
+        eprintln!(
+            "cargo:warning=No object files found in {} for {}",
+            obj_dir, lib_name
+        );
         return;
     }
 
@@ -370,7 +410,8 @@ fn create_archive_from_objects(ar: &str, out_dir: &Path, lib_name: &str, obj_dir
         cmd.arg(obj);
     }
 
-    let status = cmd.status()
+    let status = cmd
+        .status()
         .unwrap_or_else(|e| panic!("Failed to run ar for {}: {}", lib_name, e));
     if !status.success() {
         panic!("ar failed for {}", lib_name);

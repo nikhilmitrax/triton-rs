@@ -1,0 +1,5 @@
+batch_heads=8
+seq_len=128
+head_dim=32
+seed=5
+description=large batch (8 heads), shorter seq (128)

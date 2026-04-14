@@ -1,0 +1,5 @@
+batch_heads=4
+seq_len=256
+head_dim=32
+seed=4
+description=block-structured: first KV block dominates (exercises m_old > m_new path)

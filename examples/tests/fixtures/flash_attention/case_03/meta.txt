@@ -1,0 +1,5 @@
+batch_heads=4
+seq_len=256
+head_dim=32
+seed=3
+description=near-zero QK scores, near-uniform softmax

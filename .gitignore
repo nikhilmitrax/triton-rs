@@ -46,3 +46,6 @@ vendor/
 
 # Agent config
 .gemini/
+
+# Generated test fixtures (binary data, regenerate with gen_flash_attn_fixtures.py)
+examples/tests/fixtures/**/*.bin

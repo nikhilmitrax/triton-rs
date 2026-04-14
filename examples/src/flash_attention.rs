@@ -1,9 +1,8 @@
-//! # Flash Attention — Demonstrating `triton_device!` and Multi-Kernel Support
+//! # Flash Attention — Demonstrating `#[kernel]` and `#[device_fn]`
 //!
-//! This example showcases the new module organization features:
-//! - **`triton_device!`**: Defines reusable softmax helper device functions
-//! - **Multi-kernel `triton_module!`**: Forward attention kernel using shared
-//!   device functions via `#[use_triton]`
+//! This example showcases the kernel organization features:
+//! - **`#[device_fn]`**: Defines reusable softmax helper device functions
+//! - **`#[kernel]`**: Forward attention kernel with JIT compilation
 //!
 //! ## Algorithm (Flash Attention v1, simplified)
 //!
@@ -20,29 +19,30 @@
 //! Compares GPU results against a CPU reference implementation.
 
 use triton_core::{Tensor, triton};
-use triton_dsl_macro::triton_module;
+use triton_dsl_macro::{device_fn, kernel};
 
 use cudarc::driver::CudaContext;
+
+#[macro_use]
+#[path = "print_utils.rs"]
+mod print_utils;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Device function library — reusable softmax helpers
 // ═══════════════════════════════════════════════════════════════════════
 
-/// These device functions are defined with `triton_device!` and demonstrate
-/// how activation/utility functions can be shared across kernels.
-///
-/// The MLIR for these functions is cached to `$OUT_DIR/triton_device/`
-/// and can be imported by any `triton_module!` via `#[use_triton]`.
+/// Reusable device functions that can be shared across kernels.
+/// Each function annotated with `#[device_fn]` generates an IR provider
+/// struct that kernels can automatically discover via dependency tracking.
 mod softmax_helpers {
     use triton_core::{Tensor, triton};
-    use triton_dsl_macro::triton_device;
+    use triton_dsl_macro::device_fn;
 
-    triton_device! {
-        /// Online softmax rescale: given old and new max values,
-        /// compute the correction factor exp(old_max - new_max).
-        fn softmax_rescale(old_max: Tensor<f32>, new_max: Tensor<f32>) -> Tensor<f32> {
-            triton::exp(old_max - new_max)
-        }
+    /// Online softmax rescale: given old and new max values,
+    /// compute the correction factor exp(old_max - new_max).
+    #[device_fn]
+    pub fn softmax_rescale(old_max: Tensor<f32>, new_max: Tensor<f32>) -> Tensor<f32> {
+        triton::exp(old_max - new_max)
     }
 }
 
@@ -57,100 +57,100 @@ mod softmax_helpers {
 /// - Online softmax (numerically stable, single-pass)
 /// - Matrix multiplication via `triton::dot`
 /// - `#[use_triton]` to import device functions
-triton_module! {
-    /// Simplified Flash Attention Forward
-    ///
-    /// Computes: O = softmax(Q @ K^T / sqrt(d)) @ V
-    ///
-    /// Layout: [batch*heads, seq_len, head_dim] in row-major
-    #[kernel(BLOCK_M = 64, BLOCK_N = 32, HEAD_DIM = 32)]
-    #[allow(non_snake_case, unused_variables, dead_code)]
-    fn flash_attention_fwd(
-        q: &Tensor<f32>,       // [B*H, M, D]
-        k: &Tensor<f32>,       // [B*H, N, D]
-        v: &Tensor<f32>,       // [B*H, N, D]
-        output: &mut Tensor<f32>, // [B*H, M, D]
-        seq_len: i32,          // N (key/value sequence length)
-        head_dim: i32,         // D (head dimension, must == HEAD_DIM)
-        stride_qm: i32,       // stride along M dimension for Q
-        stride_km: i32,       // stride along N dimension for K
-        stride_vm: i32,       // stride along N dimension for V
-        stride_om: i32        // stride along M dimension for output
-    ) {
-        // ── Block indices ────────────────────────────────────────────
-        let pid_m = triton::program_id(0);    // which M-block
-        let pid_bh = triton::program_id(1);   // which batch*head
+/// Simplified Flash Attention Forward
+///
+/// Computes: O = softmax(Q @ K^T / sqrt(d)) @ V
+///
+/// Layout: [batch*heads, seq_len, head_dim] in row-major
+const HD: i32 = 128; // HEAD_DIM value for this example
 
-        // ── Row offsets for this query block ─────────────────────────
-        let offs_m = pid_m * BLOCK_M + triton::arange(0, BLOCK_M);
-        let offs_d = triton::arange(0, HEAD_DIM);
+#[kernel]
+#[allow(non_snake_case, unused_variables, dead_code)]
+pub fn flash_attention_fwd<const BLOCK_M: i32, const BLOCK_N: i32, const HEAD_DIM: i32>(
+    q: &Tensor<f32>,          // [B*H, M, D]
+    k: &Tensor<f32>,          // [B*H, N, D]
+    v: &Tensor<f32>,          // [B*H, N, D]
+    output: &mut Tensor<f32>, // [B*H, M, D]
+    seq_len: i32,             // N (key/value sequence length)
+    head_dim: i32,            // D (head dimension, must == HEAD_DIM)
+    stride_qm: i32,           // stride along M dimension for Q
+    stride_km: i32,           // stride along N dimension for K
+    stride_vm: i32,           // stride along N dimension for V
+    stride_om: i32,           // stride along M dimension for output
+) {
+    // ── Block indices ────────────────────────────────────────────
+    let pid_m = triton::program_id(0); // which M-block
+    let pid_bh = triton::program_id(1); // which batch*head
 
-        let offs_m_col = offs_m.expand_dims(1);  // [BLOCK_M, 1]
-        let offs_d_row = offs_d.expand_dims(0);  // [1, HEAD_DIM]
+    // ── Row offsets for this query block ─────────────────────────
+    let offs_m = pid_m * BLOCK_M + triton::arange(0, BLOCK_M);
+    let offs_d = triton::arange(0, HEAD_DIM);
 
-        // ── Load Q tile [BLOCK_M, HEAD_DIM] ─────────────────────────
-        let q_base = q + pid_bh * seq_len * head_dim;
-        let q_offs = offs_m_col * stride_qm + offs_d_row;
-        let q_ptrs = q_base + q_offs;
-        let q_tile = triton::load(q_ptrs);
+    let offs_m_col = offs_m.expand_dims(1); // [BLOCK_M, 1]
+    let offs_d_row = offs_d.expand_dims(0); // [1, HEAD_DIM]
 
-        // ── Initialize accumulators ─────────────────────────────────
-        let mut acc = triton::zeros(BLOCK_M, HEAD_DIM);  // O accumulator
-        let mut m_i = triton::zeros(BLOCK_M, 1);           // running max (init to 0 is fine, gets overwritten)
-        let mut l_i = triton::zeros(BLOCK_M, 1);           // running sum of exp
+    // ── Load Q tile [BLOCK_M, HEAD_DIM] ─────────────────────────
+    let q_base = q + pid_bh * seq_len * head_dim;
+    let q_offs = offs_m_col * stride_qm + offs_d_row;
+    let q_ptrs = q_base + q_offs;
+    let q_tile = triton::load(q_ptrs);
 
-        // ── Loop over K/V blocks ────────────────────────────────────
-        for kv_start in triton::range(0, seq_len, BLOCK_N) {
-            let offs_n = kv_start + triton::arange(0, BLOCK_N);
-            let offs_n_col = offs_n.expand_dims(1);  // [BLOCK_N, 1]
-            let _offs_n_row = offs_n.expand_dims(0);  // [1, BLOCK_N]
+    // ── Initialize accumulators ─────────────────────────────────
+    let mut acc = triton::zeros(BLOCK_M, HEAD_DIM); // O accumulator
+    let mut m_i = triton::zeros(BLOCK_M, 1); // running max (init to 0 is fine, gets overwritten)
+    let mut l_i = triton::zeros(BLOCK_M, 1); // running sum of exp
 
-            // ── Load K tile [BLOCK_N, HEAD_DIM] ─────────────────────
-            let k_base = k + pid_bh * seq_len * head_dim;
-            let k_offs = offs_n_col * stride_km + offs_d_row;
-            let k_ptrs = k_base + k_offs;
-            let k_tile = triton::load(k_ptrs);
+    // ── Loop over K/V blocks ────────────────────────────────────
+    for kv_start in triton::range(0, seq_len, BLOCK_N) {
+        let offs_n = kv_start + triton::arange(0, BLOCK_N);
+        let offs_n_col = offs_n.expand_dims(1); // [BLOCK_N, 1]
+        let _offs_n_row = offs_n.expand_dims(0); // [1, BLOCK_N]
 
-            // ── Compute S = Q @ K^T  [BLOCK_M, BLOCK_N] ────────────
-            // K^T: transpose [BLOCK_N, HEAD_DIM] → [HEAD_DIM, BLOCK_N]
-            let k_t = k_tile.trans();
-            let s_init = triton::zeros(BLOCK_M, BLOCK_N);
-            let scores = triton::dot(q_tile, k_t, s_init);
+        // ── Load K tile [BLOCK_N, HEAD_DIM] ─────────────────────
+        let k_base = k + pid_bh * seq_len * head_dim;
+        let k_offs = offs_n_col * stride_km + offs_d_row;
+        let k_ptrs = k_base + k_offs;
+        let k_tile = triton::load(k_ptrs);
 
-            // ── Online softmax: find max, compute exp, track sum ────
-            let row_max = triton::max(&scores, 1);          // [BLOCK_M]
-            let row_max_2d = row_max.expand_dims(1);         // [BLOCK_M, 1]
-            let shifted = scores - row_max_2d;
-            let p = triton::exp(shifted);                    // exp(S - max)
-            let row_sum = triton::sum(&p, 1);                // sum of exp
-            let row_sum_2d = row_sum.expand_dims(1);         // [BLOCK_M, 1]
+        // ── Compute S = Q @ K^T  [BLOCK_M, BLOCK_N] ────────────
+        // K^T: transpose [BLOCK_N, HEAD_DIM] → [HEAD_DIM, BLOCK_N]
+        let k_t = k_tile.trans();
+        let s_init = triton::zeros(BLOCK_M, BLOCK_N);
+        let scores = triton::dot(q_tile, k_t, s_init);
 
-            // ── Rescale previous accumulator ────────────────────────
-            // correction = exp(old_max - new_max)
-            let correction = triton::exp(m_i - row_max_2d);
-            acc = acc * correction;
-            l_i = l_i * correction + row_sum_2d;
-            m_i = row_max_2d;
+        // ── Online softmax: find max, compute exp, track sum ────
+        let row_max = triton::max(&scores, 1); // [BLOCK_M]
+        let row_max_2d = row_max.expand_dims(1); // [BLOCK_M, 1]
+        let shifted = scores - row_max_2d;
+        let p = triton::exp(shifted); // exp(S - max)
+        let row_sum = triton::sum(&p, 1); // sum of exp
+        let row_sum_2d = row_sum.expand_dims(1); // [BLOCK_M, 1]
 
-            // ── Load V tile [BLOCK_N, HEAD_DIM] and accumulate ──────
-            let v_base = v + pid_bh * seq_len * head_dim;
-            let v_offs = offs_n_col * stride_vm + offs_d_row;
-            let v_ptrs = v_base + v_offs;
-            let v_tile = triton::load(v_ptrs);
+        // ── Rescale previous accumulator ────────────────────────
+        // correction = exp(old_max - new_max)
+        let correction = triton::exp(m_i - row_max_2d);
+        acc = acc * correction;
+        l_i = l_i * correction + row_sum_2d;
+        m_i = row_max_2d;
 
-            // acc += P @ V  ([BLOCK_M, BLOCK_N] @ [BLOCK_N, HEAD_DIM])
-            acc = triton::dot(p, v_tile, acc);
-        }
+        // ── Load V tile [BLOCK_N, HEAD_DIM] and accumulate ──────
+        let v_base = v + pid_bh * seq_len * head_dim;
+        let v_offs = offs_n_col * stride_vm + offs_d_row;
+        let v_ptrs = v_base + v_offs;
+        let v_tile = triton::load(v_ptrs);
 
-        // ── Normalize by sum of exponentials ────────────────────────
-        let out_tile = acc / l_i;
-
-        // ── Store output tile [BLOCK_M, HEAD_DIM] ───────────────────
-        let o_base = output + pid_bh * seq_len * head_dim;
-        let o_offs = offs_m_col * stride_om + offs_d_row;
-        let o_ptrs = o_base + o_offs;
-        triton::store(o_ptrs, out_tile);
+        // acc += P @ V  ([BLOCK_M, BLOCK_N] @ [BLOCK_N, HEAD_DIM])
+        acc = triton::dot(p, v_tile, acc);
     }
+
+    // ── Normalize by sum of exponentials ────────────────────────
+    let out_tile = acc / l_i;
+
+    // ── Store output tile [BLOCK_M, HEAD_DIM] ───────────────────
+    let o_base = output + pid_bh * seq_len * head_dim;
+    let o_offs = offs_m_col * stride_om + offs_d_row;
+    let o_ptrs = o_base + o_offs;
+    triton::store(o_ptrs, out_tile);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -158,8 +158,12 @@ triton_module! {
 // ═══════════════════════════════════════════════════════════════════════
 
 fn cpu_attention(
-    q: &[f32], k: &[f32], v: &[f32],
-    batch_heads: usize, seq_len: usize, head_dim: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    batch_heads: usize,
+    seq_len: usize,
+    head_dim: usize,
 ) -> Vec<f32> {
     let mut output = vec![0.0f32; batch_heads * seq_len * head_dim];
 
@@ -197,55 +201,35 @@ fn cpu_attention(
     output
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-// Main: GPU execution and validation
-// ═══════════════════════════════════════════════════════════════════════
-
-const BATCH_HEADS: usize = 2;    // batch_size * num_heads
-const SEQ_LEN: usize = 64;       // sequence length (must be multiple of BLOCK_N=32)
-const HEAD_DIM: usize = 32;      // head dimension (must == kernel's HEAD_DIM)
+const BATCH_HEADS: usize = 2; // batch_size * num_heads
+const SEQ_LEN: usize = 64; // sequence length (must be multiple of BLOCK_N=32)
+// HD is already defined at the top as i32 for the kernel
 
 fn main() -> anyhow::Result<()> {
-    println!("╔══════════════════════════════════════════════════════╗");
-    println!("║  Flash Attention — triton_device! + Multi-Kernel    ║");
-    println!("╚══════════════════════════════════════════════════════╝");
-    println!();
-    println!("  Batch×Heads: {}", BATCH_HEADS);
-    println!("  Seq Length:  {}", SEQ_LEN);
-    println!("  Head Dim:    {}", HEAD_DIM);
-    println!();
-
     // ── Step 1: Inspect the generated launcher ───────────────────────
-    println!("── Step 1: Launcher Inspection ──────────────────────────");
-    println!("  Struct:        FlashAttentionFwdLauncher");
-    println!("  NUM_WARPS:     {}", FlashAttentionFwdLauncher::NUM_WARPS);
-    println!("  NUM_STAGES:    {}", FlashAttentionFwdLauncher::NUM_STAGES);
-    println!("  NUM_USER_ARGS: {}", FlashAttentionFwdLauncher::NUM_USER_ARGS);
-    println!();
+    step!(1, "Launcher Inspection");
+    launcher_info!(
+        "flash_attention_fwdLauncher::<64, 32, 128>",
+        flash_attention_fwdLauncher::<64, 32, 128>::NUM_WARPS,
+        flash_attention_fwdLauncher::<64, 32, 128>::NUM_STAGES,
+        flash_attention_fwdLauncher::<64, 32, 128>::NUM_USER_ARGS
+    );
 
     // ── Step 2: Show the generated MLIR ──────────────────────────────
-    println!("── Step 2: Generated MLIR ──────────────────────────────");
-    println!("{}", FlashAttentionFwdLauncher::MLIR);
-
-    // Verify MLIR contains expected ops
-    let mlir = FlashAttentionFwdLauncher::MLIR;
-    assert!(mlir.contains("tt.dot"), "MLIR should contain tt.dot");
-    assert!(mlir.contains("tt.reduce"), "MLIR should contain tt.reduce");
-    assert!(mlir.contains("math.exp"), "MLIR should contain math.exp");
-    assert!(mlir.contains("tt.trans"), "MLIR should contain tt.trans");
-    println!("  ✓ MLIR contains tt.dot, tt.reduce, math.exp, tt.trans");
-    println!();
+    step!(2, "Generated PTX (Native JIT)");
+    let output_ptx = flash_attention_fwdLauncher::<64, 32, 128>::compile_ptx()
+        .expect("Failed to natively generate MLIR and compile PTX");
+    status_done!("Dynamic PTX mapped string size: {} bytes", output_ptx.len());
 
     // ── Step 3: Initialize CUDA ──────────────────────────────────────
-    println!("── Step 3: Initializing CUDA ────────────────────────────");
+    step!(3, "Initializing CUDA");
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
-    println!("  ✓ CUDA initialized on device 0");
-    println!();
+    status_done!("CUDA initialized on device 0");
 
     // ── Step 4: Prepare host data ────────────────────────────────────
-    println!("── Step 4: Preparing data ──────────────────────────────");
-    let total_elems = BATCH_HEADS * SEQ_LEN * HEAD_DIM;
+    step!(4, "Preparing data");
+    let total_elems = BATCH_HEADS * SEQ_LEN * (HD as usize);
 
     // Deterministic input: small values for numerical stability
     let q_host: Vec<f32> = (0..total_elems)
@@ -258,44 +242,46 @@ fn main() -> anyhow::Result<()> {
         .map(|i| ((i as f32) * 0.017 + 2.0).sin() * 0.5)
         .collect();
 
-    let expected = cpu_attention(&q_host, &k_host, &v_host, BATCH_HEADS, SEQ_LEN, HEAD_DIM);
-    println!("  ✓ CPU reference attention computed");
-    println!();
+    let expected = cpu_attention(&q_host, &k_host, &v_host, BATCH_HEADS, SEQ_LEN, HD as usize);
+    status_done!("CPU reference attention computed");
 
     // ── Step 5: Allocate device memory ───────────────────────────────
-    println!("── Step 5: Allocating device memory ──────────────────────");
+    step!(5, "Allocating device memory");
     let q_dev = stream.memcpy_stod(&q_host)?;
     let k_dev = stream.memcpy_stod(&k_host)?;
     let v_dev = stream.memcpy_stod(&v_host)?;
     let mut o_dev = stream.alloc_zeros::<f32>(total_elems)?;
-    println!("  ✓ Q, K, V, O buffers allocated");
-    println!();
+    status_done!("Q, K, V, O buffers allocated");
 
     // ── Step 6: Launch kernel ────────────────────────────────────────
-    let grid_m = (SEQ_LEN as u32 + 63) / 64;   // ceil(SEQ_LEN / BLOCK_M)
+    let grid_m = (SEQ_LEN as u32 + 63) / 64; // ceil(SEQ_LEN / BLOCK_M)
     let grid_bh = BATCH_HEADS as u32;
 
-    println!("── Step 6: Launching FlashAttentionFwdLauncher ────────");
-    println!("  grid=({}, {}, 1)", grid_m, grid_bh);
+    step!(6, "Launching FlashAttentionFwdLauncher");
+    grid!(grid_m, grid_bh, 1);
 
-    FlashAttentionFwdLauncher::launch(
+    flash_attention_fwdLauncher::<64, 32, 128>::launch(
         &stream,
-        grid_m, grid_bh, 1,
-        &q_dev, &k_dev, &v_dev, &mut o_dev,
-        SEQ_LEN as i32,    // seq_len
-        HEAD_DIM as i32,    // head_dim
-        HEAD_DIM as i32,    // stride_qm (row-major: stride = head_dim)
-        HEAD_DIM as i32,    // stride_km
-        HEAD_DIM as i32,    // stride_vm
-        HEAD_DIM as i32,    // stride_om
+        grid_m,
+        grid_bh,
+        1,
+        &q_dev,
+        &k_dev,
+        &v_dev,
+        &mut o_dev,
+        SEQ_LEN as i32, // seq_len
+        HD as i32,      // head_dim
+        HD as i32,      // stride_qm (row-major: stride = head_dim)
+        HD as i32,      // stride_km
+        HD as i32,      // stride_vm
+        HD as i32,      // stride_om
     )?;
 
     stream.synchronize()?;
-    println!("  ✓ Kernel executed");
-    println!();
+    status_done!("Kernel executed");
 
     // ── Step 7: Validate results ─────────────────────────────────────
-    println!("── Step 7: Validating results ──────────────────────────");
+    step!(7, "Validating results");
     let o_host: Vec<f32> = stream.memcpy_dtov(&o_dev)?;
 
     let mut max_err: f32 = 0.0;
@@ -306,9 +292,9 @@ fn main() -> anyhow::Result<()> {
         max_err = max_err.max(err);
         if err > tol {
             if errors < 5 {
-                let bh = i / (SEQ_LEN * HEAD_DIM);
-                let m = (i / HEAD_DIM) % SEQ_LEN;
-                let d = i % HEAD_DIM;
+                let bh = i / (SEQ_LEN * (HD as usize));
+                let m = (i / (HD as usize)) % SEQ_LEN;
+                let d = i % (HD as usize);
                 eprintln!(
                     "  MISMATCH at [bh={},m={},d={}]: expected {:.6}, got {:.6} (err={:.2e})",
                     bh, m, d, expected[i], o_host[i], err
@@ -318,26 +304,31 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!();
     if errors == 0 {
-        println!("╔══════════════════════════════════════════════════════╗");
-        println!("║  ✅ ALL {} ELEMENTS CORRECT                   ║", total_elems);
-        println!("║     Max absolute error: {:.2e}                      ║", max_err);
-        println!("╚══════════════════════════════════════════════════════╝");
+        success_box!(total_elems, max_err);
     } else {
-        println!("  ❌ {} / {} elements had mismatches (max err={:.2e})",
-            errors, total_elems, max_err);
+        println!();
+        error_count!(errors, total_elems, max_err);
         // Don't exit with error for now — flash attention numerics
         // can differ due to online softmax associativity
     }
 
     // Sample results
-    println!();
-    println!("Sample results (batch_head=0):");
-    for &(m, d) in &[(0, 0), (0, 1), (SEQ_LEN/2, 0), (SEQ_LEN-1, HEAD_DIM-1)] {
-        let idx = m * HEAD_DIM + d;
-        println!("  O[0,{},{}] = {:.6} (expected {:.6})",
-            m, d, o_host[idx], expected[idx]);
+    sample_header!("batch_head=0");
+    for &(m, d) in &[
+        (0, 0),
+        (0, 1),
+        (SEQ_LEN / 2, 0),
+        (SEQ_LEN - 1, (HD as usize) - 1),
+    ] {
+        let idx = m * (HD as usize) + d;
+        sample!(
+            "O[0,{},{}] = {:.6} (expected {:.6})",
+            m,
+            d,
+            o_host[idx],
+            expected[idx]
+        );
     }
 
     Ok(())
@@ -361,8 +352,10 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    const FIXTURE_ROOT: &str =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/flash_attention");
+    const FIXTURE_ROOT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/flash_attention"
+    );
 
     // Absolute error tolerance.  The reference is computed in f64 and cast to
     // f32; the kernel uses online softmax (different accumulation order).
@@ -383,7 +376,11 @@ mod tests {
                  Run: python examples/tests/gen_flash_attn_fixtures.py"
             )
         });
-        assert_eq!(bytes.len() % 4, 0, "{path}: length not a multiple of 4 bytes");
+        assert_eq!(
+            bytes.len() % 4,
+            0,
+            "{path}: length not a multiple of 4 bytes"
+        );
         bytes
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -412,8 +409,8 @@ mod tests {
             };
             match k {
                 "batch_heads" => batch_heads = v.parse().ok(),
-                "seq_len"     => seq_len     = v.parse().ok(),
-                "head_dim"    => head_dim    = v.parse().ok(),
+                "seq_len" => seq_len = v.parse().ok(),
+                "head_dim" => head_dim = v.parse().ok(),
                 "description" => description = v.to_string(),
                 _ => {}
             }
@@ -421,8 +418,8 @@ mod tests {
 
         Case {
             batch_heads: batch_heads.unwrap_or_else(|| panic!("{path}: missing batch_heads")),
-            seq_len:     seq_len    .unwrap_or_else(|| panic!("{path}: missing seq_len")),
-            head_dim:    head_dim   .unwrap_or_else(|| panic!("{path}: missing head_dim")),
+            seq_len: seq_len.unwrap_or_else(|| panic!("{path}: missing seq_len")),
+            head_dim: head_dim.unwrap_or_else(|| panic!("{path}: missing head_dim")),
             description,
         }
     }
@@ -461,41 +458,62 @@ mod tests {
     /// within ABS_TOL of the Python reference.
     fn run_case(case_dir: &str, stream: &std::sync::Arc<cudarc::driver::CudaStream>) {
         let meta = read_meta(case_dir);
-        let Case { batch_heads, seq_len, head_dim, ref description } = meta;
+        let Case {
+            batch_heads,
+            seq_len,
+            head_dim,
+            ref description,
+        } = meta;
 
-        assert_eq!(head_dim, 32, "{case_dir}: head_dim must be 32 (kernel constant)");
-        assert_eq!(seq_len % 64, 0, "{case_dir}: seq_len must be a multiple of 64");
+        assert_eq!(
+            head_dim, 32,
+            "{case_dir}: head_dim must be 32 (kernel constant)"
+        );
+        assert_eq!(
+            seq_len % 64,
+            0,
+            "{case_dir}: seq_len must be a multiple of 64"
+        );
 
         let total = batch_heads * seq_len * head_dim;
 
-        let q_host  = read_f32_bin(&format!("{case_dir}/q.bin"));
-        let k_host  = read_f32_bin(&format!("{case_dir}/k.bin"));
-        let v_host  = read_f32_bin(&format!("{case_dir}/v.bin"));
+        let q_host = read_f32_bin(&format!("{case_dir}/q.bin"));
+        let k_host = read_f32_bin(&format!("{case_dir}/k.bin"));
+        let v_host = read_f32_bin(&format!("{case_dir}/v.bin"));
         let reference = read_f32_bin(&format!("{case_dir}/output.bin"));
 
-        assert_eq!(q_host.len(),    total, "{case_dir}: q.bin size mismatch");
-        assert_eq!(k_host.len(),    total, "{case_dir}: k.bin size mismatch");
-        assert_eq!(v_host.len(),    total, "{case_dir}: v.bin size mismatch");
-        assert_eq!(reference.len(), total, "{case_dir}: output.bin size mismatch");
+        assert_eq!(q_host.len(), total, "{case_dir}: q.bin size mismatch");
+        assert_eq!(k_host.len(), total, "{case_dir}: k.bin size mismatch");
+        assert_eq!(v_host.len(), total, "{case_dir}: v.bin size mismatch");
+        assert_eq!(
+            reference.len(),
+            total,
+            "{case_dir}: output.bin size mismatch"
+        );
 
         let q_dev = stream.memcpy_stod(&q_host).unwrap();
         let k_dev = stream.memcpy_stod(&k_host).unwrap();
         let v_dev = stream.memcpy_stod(&v_host).unwrap();
         let mut o_dev = stream.alloc_zeros::<f32>(total).unwrap();
 
-        let grid_m  = (seq_len  as u32 + 63) / 64;
-        let grid_bh =  batch_heads as u32;
+        let grid_m = (seq_len as u32 + 63) / 64;
+        let grid_bh = batch_heads as u32;
 
-        FlashAttentionFwdLauncher::launch(
+        flash_attention_fwdLauncher::<64, 32, 128>::launch(
             stream,
-            grid_m, grid_bh, 1,
-            &q_dev, &k_dev, &v_dev, &mut o_dev,
-            seq_len  as i32,
+            grid_m,
+            grid_bh,
+            1,
+            &q_dev,
+            &k_dev,
+            &v_dev,
+            &mut o_dev,
+            seq_len as i32,
             head_dim as i32,
-            head_dim as i32,  // stride_qm (row-major)
-            head_dim as i32,  // stride_km
-            head_dim as i32,  // stride_vm
-            head_dim as i32,  // stride_om
+            head_dim as i32, // stride_qm (row-major)
+            head_dim as i32, // stride_km
+            head_dim as i32, // stride_vm
+            head_dim as i32, // stride_om
         )
         .unwrap_or_else(|e| panic!("{case_dir}: kernel launch failed: {e}"));
 
@@ -512,8 +530,8 @@ mod tests {
             if err > ABS_TOL {
                 if mismatches < 5 {
                     let bh = i / (seq_len * head_dim);
-                    let m  = (i / head_dim) % seq_len;
-                    let d  = i % head_dim;
+                    let m = (i / head_dim) % seq_len;
+                    let d = i % head_dim;
                     eprintln!(
                         "  {case_dir} mismatch [bh={bh},m={m},d={d}]: \
                          got={:.6}, ref={:.6}, err={:.2e}",

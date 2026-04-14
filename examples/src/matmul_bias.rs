@@ -13,61 +13,65 @@
 //! Expected result: every element `C[i][j] = K + bias[j]` (since A=1, B=1, dot=K).
 
 use triton_core::{Tensor, triton};
-use triton_dsl_macro::triton_module;
+use triton_dsl_macro::{device_fn, kernel};
 
 use cudarc::driver::CudaContext;
+
+#[macro_use]
+#[path = "print_utils.rs"]
+mod print_utils;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Kernel definition
 // ═══════════════════════════════════════════════════════════════════════
 
-triton_module! {
-    #[kernel(BLOCK_M = 64, BLOCK_N = 64, BLOCK_K = 32)]
-    #[allow(non_snake_case, unused_variables, dead_code)]
-    fn matmul_bias(
-        a: &Tensor<f32>,
-        b: &Tensor<f32>,
-        bias: &Tensor<f32>,
-        c: &mut Tensor<f32>,
-        M: i32, N: i32, K: i32
-    ) {
-        let pid_m = triton::program_id(0);
-        let pid_n = triton::program_id(1);
+#[kernel]
+#[allow(non_snake_case, unused_variables, dead_code)]
+pub fn matmul_bias<const BLOCK_M: i32, const BLOCK_N: i32, const BLOCK_K: i32>(
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    bias: &Tensor<f32>,
+    c: &mut Tensor<f32>,
+    M: i32,
+    N: i32,
+    K: i32,
+) {
+    let pid_m = triton::program_id(0);
+    let pid_n = triton::program_id(1);
 
-        let offs_am = pid_m * BLOCK_M + triton::arange(0, BLOCK_M);
-        let offs_bn = pid_n * BLOCK_N + triton::arange(0, BLOCK_N);
+    let offs_am = pid_m * BLOCK_M + triton::arange(0, BLOCK_M);
+    let offs_bn = pid_n * BLOCK_N + triton::arange(0, BLOCK_N);
 
-        let offs_am_col = offs_am.expand_dims(1);   // tensor<64x1xi32>
-        let offs_bn_row = offs_bn.expand_dims(0);   // tensor<1x64xi32>
+    let offs_am_col = offs_am.expand_dims(1); // tensor<64x1xi32>
+    let offs_bn_row = offs_bn.expand_dims(0); // tensor<1x64xi32>
 
-        let mut acc = triton::zeros::<f32>(BLOCK_M, BLOCK_N);  // tensor<64x64xf32>
+    let mut acc = triton::zeros::<f32>(BLOCK_M, BLOCK_N); // tensor<64x64xf32>
 
-        for k in triton::range(0, K, BLOCK_K) {
-            let offs_k = triton::arange(0, BLOCK_K) + k;
-            let offs_k_row = offs_k.expand_dims(0);  // tensor<1x32xi32>
-            let offs_k_col = offs_k.expand_dims(1);  // tensor<32x1xi32>
+    for k in triton::range(0, K, BLOCK_K) {
+        let offs_k = triton::arange(0, BLOCK_K) + k;
+        let offs_k_row = offs_k.expand_dims(0); // tensor<1x32xi32>
+        let offs_k_col = offs_k.expand_dims(1); // tensor<32x1xi32>
 
-            let a_offs = offs_am_col * K + offs_k_row;
-            let a_ptrs = a + a_offs;
-            let a_val = triton::load(a_ptrs);
+        let a_offs = offs_am_col * K + offs_k_row;
+        let a_ptrs = a + a_offs;
+        let a_val = triton::load(a_ptrs);
 
-            let b_offs = offs_k_col * N + offs_bn_row;
-            let b_ptrs = b + b_offs;
-            let b_val = triton::load(b_ptrs);
+        let b_offs = offs_k_col * N + offs_bn_row;
+        let b_ptrs = b + b_offs;
+        let b_val = triton::load(b_ptrs);
 
-            acc = triton::dot(a_val, b_val, acc);
-        }
-
-        // STRESS TEST: Load 1D bias [BLOCK_N], expand to [1, BLOCK_N],
-        // and let the DSL auto-broadcast against [BLOCK_M, BLOCK_N] accumulator.
-        let bias_ptrs = bias + offs_bn;
-        let bias_val = triton::load(bias_ptrs);
-        let acc_with_bias = acc + bias_val.expand_dims(0);
-
-        let c_offs = offs_am_col * N + offs_bn_row;
-        let c_ptrs = c + c_offs;
-        triton::store(c_ptrs, acc_with_bias);
+        acc = triton::dot(a_val, b_val, acc);
     }
+
+    // STRESS TEST: Load 1D bias [BLOCK_N], expand to [1, BLOCK_N],
+    // and let the DSL auto-broadcast against [BLOCK_M, BLOCK_N] accumulator.
+    let bias_ptrs = bias + offs_bn;
+    let bias_val = triton::load(bias_ptrs);
+    let acc_with_bias = acc + bias_val.expand_dims(0);
+
+    let c_offs = offs_am_col * N + offs_bn_row;
+    let c_ptrs = c + c_offs;
+    triton::store(c_ptrs, acc_with_bias);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -79,10 +83,7 @@ const DIM_N: usize = 64;
 const DIM_K: usize = 32;
 
 /// CPU reference: C = A × B + bias (row-broadcast)
-fn cpu_matmul_bias(
-    a: &[f32], b: &[f32], bias: &[f32],
-    m: usize, n: usize, k: usize,
-) -> Vec<f32> {
+fn cpu_matmul_bias(a: &[f32], b: &[f32], bias: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for i in 0..m {
         for j in 0..n {
@@ -97,36 +98,35 @@ fn cpu_matmul_bias(
 }
 
 fn main() -> anyhow::Result<()> {
-    println!("╔══════════════════════════════════════════════════════╗");
-    println!("║  Triton Matmul + Bias — Broadcasting Stress Test    ║");
-    println!("╚══════════════════════════════════════════════════════╝");
-    println!();
-    println!("  Dimensions: M={} N={} K={}", DIM_M, DIM_N, DIM_K);
-    println!("  C[i][j] = dot(A[i,:], B[:,j]) + bias[j]");
-    println!("  With A=1, B=1: C[i][j] = K + bias[j] = {} + j", DIM_K);
+    banner!("Triton Matmul + Bias — Broadcasting Stress Test");
+    desc!("Dimensions: M={} N={} K={}", DIM_M, DIM_N, DIM_K);
+    desc!("C[i][j] = dot(A[i,:], B[:,j]) + bias[j]");
+    desc!("With A=1, B=1: C[i][j] = K + bias[j] = {} + j", DIM_K);
     println!();
 
     // ── Step 1: Inspect via launcher ─────────────────────────────────
-    println!("── Step 1: Launcher Inspection ──────────────────────────");
-    println!("  Struct:        MatmulBiasLauncher");
-    println!("  NUM_WARPS:     {}", MatmulBiasLauncher::NUM_WARPS);
-    println!("  NUM_STAGES:    {}", MatmulBiasLauncher::NUM_STAGES);
-    println!("  NUM_USER_ARGS: {}", MatmulBiasLauncher::NUM_USER_ARGS);
-    println!();
+    step!(1, "Launcher Inspection");
+    launcher_info!(
+        "matmul_biasLauncher::<64, 64, 32>",
+        matmul_biasLauncher::<64, 64, 32>::NUM_WARPS,
+        matmul_biasLauncher::<64, 64, 32>::NUM_STAGES,
+        matmul_biasLauncher::<64, 64, 32>::NUM_USER_ARGS
+    );
 
     // ── Step 2: Show the generated MLIR ──────────────────────────────
-    println!("── Step 2: Generated MLIR ──────────────────────────────");
-    println!("{}", MatmulBiasLauncher::MLIR);
+    step!(2, "Generated PTX (Native JIT)");
+    let output_ptx = matmul_biasLauncher::<64, 64, 32>::compile_ptx()
+        .expect("Failed to natively generate MLIR and compile PTX");
+    status_done!("Dynamic PTX mapped string size: {} bytes", output_ptx.len());
 
     // ── Step 3: Initialize CUDA ──────────────────────────────────────
-    println!("── Step 3: Initializing CUDA ────────────────────────────");
+    step!(3, "Initializing CUDA");
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
-    println!("  ✓ CUDA initialized on device 0");
-    println!();
+    status_done!("CUDA initialized on device 0");
 
     // ── Step 4: Prepare host data ────────────────────────────────────
-    println!("── Step 4: Preparing data ─────────────────────────────────");
+    step!(4, "Preparing data");
 
     // A = all ones [M × K]
     let a_host: Vec<f32> = vec![1.0f32; DIM_M * DIM_K];
@@ -137,45 +137,41 @@ fn main() -> anyhow::Result<()> {
 
     let c_expected = cpu_matmul_bias(&a_host, &b_host, &bias_host, DIM_M, DIM_N, DIM_K);
 
-    println!("  A = ones({}×{})", DIM_M, DIM_K);
-    println!("  B = ones({}×{})", DIM_K, DIM_N);
-    println!("  bias = [0, 1, 2, ..., {}]", DIM_N - 1);
-    println!("  Expected: C[i][j] = {} + j", DIM_K);
+    desc!("A = ones({}×{})", DIM_M, DIM_K);
+    desc!("B = ones({}×{})", DIM_K, DIM_N);
+    desc!("bias = [0, 1, 2, ..., {}]", DIM_N - 1);
+    desc!("Expected: C[i][j] = {} + j", DIM_K);
     println!();
 
     // ── Step 5: Allocate device memory ───────────────────────────────
-    println!("── Step 5: Allocating device memory ───────────────────────");
+    step!(5, "Allocating device memory");
     let a_dev = stream.memcpy_stod(&a_host)?;
     let b_dev = stream.memcpy_stod(&b_host)?;
     let bias_dev = stream.memcpy_stod(&bias_host)?;
     let mut c_dev = stream.alloc_zeros::<f32>(DIM_M * DIM_N)?;
-    println!("  ✓ All buffers allocated");
-    println!();
+    status_done!("All buffers allocated");
 
     // ── Step 6: Launch via auto-generated launcher ───────────────────
     let grid_m = (DIM_M as u32 + 63) / 64;
     let grid_n = (DIM_N as u32 + 63) / 64;
 
-    println!("── Step 6: Launching kernel via MatmulBiasLauncher ──────");
-    println!("  grid=({}, {}, 1)", grid_m, grid_n);
+    step!(6, "Launching kernel via MatmulBiasLauncher");
+    grid!(grid_m, grid_n, 1);
 
     let m_param = DIM_M as i32;
     let n_param = DIM_N as i32;
     let k_param = DIM_K as i32;
 
-    MatmulBiasLauncher::launch(
-        &stream,
-        grid_m, grid_n, 1,
-        &a_dev, &b_dev, &bias_dev, &mut c_dev,
-        m_param, n_param, k_param,
+    matmul_biasLauncher::<64, 64, 32>::launch(
+        &stream, grid_m, grid_n, 1, &a_dev, &b_dev, &bias_dev, &mut c_dev, m_param, n_param,
+        k_param,
     )?;
 
     stream.synchronize()?;
-    println!("  ✓ Kernel executed");
-    println!();
+    status_done!("Kernel executed");
 
     // ── Step 7: Validate results ─────────────────────────────────────
-    println!("── Step 7: Validating results ─────────────────────────────");
+    step!(7, "Validating results");
     let c_host: Vec<f32> = stream.memcpy_dtov(&c_dev)?;
 
     let mut max_err: f32 = 0.0;
@@ -196,25 +192,27 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!();
     if errors == 0 {
-        println!("╔══════════════════════════════════════════════════════╗");
-        println!("║  ✅ ALL {} ELEMENTS CORRECT                    ║", DIM_M * DIM_N);
-        println!("║     Max absolute error: {:.2e}                      ║", max_err);
-        println!("╚══════════════════════════════════════════════════════╝");
+        success_box!(DIM_M * DIM_N, max_err);
     } else {
-        println!("  ❌ {} / {} elements had mismatches (max err={:.6})",
-            errors, DIM_M * DIM_N, max_err);
+        println!();
+        error_count!(errors, DIM_M * DIM_N, max_err);
         std::process::exit(1);
     }
 
     // Sample results: show a few elements to verify bias pattern
-    println!();
-    println!("Sample results (C = A×B + bias, K={}):", DIM_K);
+    sample_header!("C = A×B + bias, K={}", DIM_K);
     for &(r, c) in &[(0, 0), (0, 1), (0, 63), (63, 0), (63, 63)] {
         let idx = r * DIM_N + c;
-        println!("  C[{},{}] = {:.1} (expected {:.1} = {} + {})",
-            r, c, c_host[idx], c_expected[idx], DIM_K, c);
+        sample!(
+            "C[{},{}] = {:.1} (expected {:.1} = {} + {})",
+            r,
+            c,
+            c_host[idx],
+            c_expected[idx],
+            DIM_K,
+            c
+        );
     }
 
     Ok(())

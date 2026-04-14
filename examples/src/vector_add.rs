@@ -19,45 +19,49 @@
 //! 4. Verify elements `1000..1023` are still the sentinel (no corruption).
 
 use triton_core::{Tensor, triton};
-use triton_dsl_macro::triton_module;
+use triton_dsl_macro::{device_fn, kernel};
 
 use cudarc::driver::CudaContext;
+
+#[macro_use]
+#[path = "print_utils.rs"]
+mod print_utils;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Kernel definition
 // ═══════════════════════════════════════════════════════════════════════
 
-triton_module! {
-    #[kernel(BLOCK_SIZE = 256)]
-    #[allow(non_snake_case, unused_variables, dead_code)]
-    fn add_vectors_unaligned(
-        a: &Tensor<f32>, b: &Tensor<f32>, c: &mut Tensor<f32>, N: i32
-    ) {
-        let pid = triton::program_id(0);
-        let offsets = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
+#[kernel]
+#[allow(non_snake_case, unused_variables, dead_code)]
+pub fn add_vectors_unaligned<const BLOCK_SIZE: i32>(
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    c: &mut Tensor<f32>,
+    N: i32,
+) {
+    let pid = triton::program_id(0);
+    let offsets = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
 
-        // STRESS TEST: Bounds checking mask generation (i1)
-        let mask = offsets < N;
+    // STRESS TEST: Bounds checking mask generation (i1)
+    let mask = offsets < N;
 
-        // STRESS TEST: Masked memory operations
-        let a_val = triton::load_masked(a + offsets, mask);
-        let b_val = triton::load_masked(b + offsets, mask);
+    // STRESS TEST: Masked memory operations
+    let a_val = triton::load_masked(a + offsets, mask);
+    let b_val = triton::load_masked(b + offsets, mask);
 
-        let res = a_val + b_val;
+    let res = a_val + b_val;
 
-        triton::store_masked(c + offsets, res, mask);
-    }
+    triton::store_masked(c + offsets, res, mask);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
 // GPU execution and validation
 // ═══════════════════════════════════════════════════════════════════════
 
+const BLOCK_SIZE: usize = 256;
+
 /// Array size — intentionally NOT a multiple of BLOCK_SIZE (256).
 const ARRAY_SIZE: usize = 1000;
-
-/// Block size must match the kernel's compile-time constant.
-const BLOCK_SIZE: usize = 256;
 
 /// Number of blocks to cover all N elements.
 const NUM_BLOCKS: usize = (ARRAY_SIZE + BLOCK_SIZE - 1) / BLOCK_SIZE; // = 4
@@ -69,37 +73,46 @@ const GRID_COVERAGE: usize = NUM_BLOCKS * BLOCK_SIZE; // = 1024
 const SENTINEL: f32 = -999.0;
 
 fn main() -> anyhow::Result<()> {
-    println!("╔══════════════════════════════════════════════════════╗");
-    println!("║  Triton Vector Add — Unaligned Bounds Stress Test   ║");
-    println!("╚══════════════════════════════════════════════════════╝");
-    println!();
-    println!("  N = {} (not a multiple of BLOCK_SIZE = {})", ARRAY_SIZE, BLOCK_SIZE);
-    println!("  Grid: {} blocks × {} threads = {} coverage",
-        NUM_BLOCKS, BLOCK_SIZE, GRID_COVERAGE);
-    println!("  Masked region: indices {}..{}", ARRAY_SIZE, GRID_COVERAGE - 1);
+    banner!("Triton Vector Add — Unaligned Bounds Stress Test");
+    desc!(
+        "N = {} (not a multiple of BLOCK_SIZE = {})",
+        ARRAY_SIZE,
+        BLOCK_SIZE
+    );
+    desc!(
+        "Grid: {} blocks × {} threads = {} coverage",
+        NUM_BLOCKS,
+        BLOCK_SIZE,
+        GRID_COVERAGE
+    );
+    desc!(
+        "Masked region: indices {}..{}",
+        ARRAY_SIZE,
+        GRID_COVERAGE - 1
+    );
     println!();
 
     // ── Step 1: Inspect via launcher ─────────────────────────────────
-    println!("── Step 1: Launcher Inspection ──────────────────────────");
-    println!("  Struct:        AddVectorsUnalignedLauncher");
-    println!("  NUM_WARPS:     {}", AddVectorsUnalignedLauncher::NUM_WARPS);
-    println!("  NUM_STAGES:    {}", AddVectorsUnalignedLauncher::NUM_STAGES);
-    println!("  NUM_USER_ARGS: {}", AddVectorsUnalignedLauncher::NUM_USER_ARGS);
-    println!();
+    step!(1, "Launcher Inspection");
+    launcher_info!(
+        "AddVectorsUnalignedLauncher::<256>",
+        add_vectors_unalignedLauncher::<256>::NUM_WARPS,
+        add_vectors_unalignedLauncher::<256>::NUM_STAGES,
+        add_vectors_unalignedLauncher::<256>::NUM_USER_ARGS
+    );
 
     // ── Step 2: Show the generated MLIR ──────────────────────────────
-    println!("── Step 2: Generated MLIR ──────────────────────────────");
-    println!("{}", AddVectorsUnalignedLauncher::MLIR);
+    step!(2, "Generated MLIR");
+    // println!("{}", ...Launcher::MLIR); // Static MLIR deprecrated
 
     // ── Step 3: Initialize CUDA ──────────────────────────────────────
-    println!("── Step 3: Initializing CUDA ────────────────────────────");
+    step!(3, "Initializing CUDA");
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
-    println!("  ✓ CUDA initialized on device 0");
-    println!();
+    status_done!("CUDA initialized on device 0");
 
     // ── Step 4: Prepare host data ────────────────────────────────────
-    println!("── Step 4: Preparing data (N = {}) ───────────────────────", ARRAY_SIZE);
+    step!(4, "Preparing data (N = {})", ARRAY_SIZE);
 
     // Input arrays: a[i] = i as f32, b[i] = (i * 2) as f32
     let a_host: Vec<f32> = (0..ARRAY_SIZE).map(|i| i as f32).collect();
@@ -107,11 +120,10 @@ fn main() -> anyhow::Result<()> {
     // Expected output: c[i] = a[i] + b[i] = i + 2i = 3i
     let c_expected: Vec<f32> = (0..ARRAY_SIZE).map(|i| (i * 3) as f32).collect();
 
-    println!("  ✓ a[i] = i, b[i] = 2i, expected c[i] = 3i");
-    println!();
+    status_done!("a[i] = i, b[i] = 2i, expected c[i] = 3i");
 
     // ── Step 5: Allocate device memory ───────────────────────────────
-    println!("── Step 5: Allocating device memory ───────────────────────");
+    step!(5, "Allocating device memory");
 
     let a_dev = stream.memcpy_stod(&a_host)?;
     let b_dev = stream.memcpy_stod(&b_host)?;
@@ -119,28 +131,35 @@ fn main() -> anyhow::Result<()> {
     // Output buffer: GRID_COVERAGE elements, pre-filled with sentinel
     let c_init: Vec<f32> = vec![SENTINEL; GRID_COVERAGE];
     let mut c_dev = stream.memcpy_stod(&c_init)?;
-    println!("  ✓ Output buffer: {} elements (sentinel = {})", GRID_COVERAGE, SENTINEL);
-    println!("  ✓ All buffers allocated");
-    println!();
+    status!(
+        "Output buffer: {} elements (sentinel = {})",
+        GRID_COVERAGE,
+        SENTINEL
+    );
+    status_done!("All buffers allocated");
 
     // ── Step 6: Launch via auto-generated launcher ───────────────────
-    println!("── Step 6: Launching kernel via AddVectorsUnalignedLauncher ──");
-    println!("  grid=({}, 1, 1)", NUM_BLOCKS);
+    step!(6, "Launching kernel via AddVectorsUnalignedLauncher");
+    grid!(NUM_BLOCKS as u32, 1, 1);
 
     let n_param = ARRAY_SIZE as i32;
 
-    AddVectorsUnalignedLauncher::launch(
+    add_vectors_unalignedLauncher::<256>::launch(
         &stream,
-        NUM_BLOCKS as u32, 1, 1,
-        &a_dev, &b_dev, &mut c_dev, n_param,
+        NUM_BLOCKS as u32,
+        1,
+        1,
+        &a_dev,
+        &b_dev,
+        &mut c_dev,
+        n_param,
     )?;
 
     stream.synchronize()?;
-    println!("  ✓ Kernel executed");
-    println!();
+    status_done!("Kernel executed");
 
     // ── Step 7: Validate results ─────────────────────────────────────
-    println!("── Step 7: Validating results ─────────────────────────────");
+    step!(7, "Validating results");
     let c_host: Vec<f32> = stream.memcpy_dtov(&c_dev)?;
 
     // Check valid region: elements 0..N-1
@@ -174,35 +193,49 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!();
     if errors == 0 && corrupted == 0 {
-        println!("╔══════════════════════════════════════════════════════╗");
-        println!("║  ✅ ALL {} ELEMENTS CORRECT                      ║", ARRAY_SIZE);
-        println!("║     Max absolute error: {:.2e}                      ║", max_err);
-        println!("║  ✅ SENTINEL REGION INTACT ({} elements untouched) ║", GRID_COVERAGE - ARRAY_SIZE);
-        println!("╚══════════════════════════════════════════════════════╝");
+        success_box!(
+            ARRAY_SIZE,
+            max_err,
+            format!(
+                "SENTINEL REGION INTACT ({} elements untouched)",
+                GRID_COVERAGE - ARRAY_SIZE
+            ),
+        );
     } else {
+        println!();
         if errors > 0 {
-            println!("  ❌ {} / {} elements had mismatches (max err={:.6})",
-                errors, ARRAY_SIZE, max_err);
+            error_count!(errors, ARRAY_SIZE, max_err);
         }
         if corrupted > 0 {
-            println!("  ❌ {} / {} sentinel elements were CORRUPTED",
-                corrupted, GRID_COVERAGE - ARRAY_SIZE);
+            error_msg!(
+                "{} / {} sentinel elements were CORRUPTED",
+                corrupted,
+                GRID_COVERAGE - ARRAY_SIZE
+            );
         }
         std::process::exit(1);
     }
 
     // Sample results
-    println!();
-    println!("Sample results (c = a + b):");
+    sample_header!("c = a + b");
     for &idx in &[0, 1, 500, 999] {
-        println!("  c[{}] = {:.1} (expected {:.1})", idx, c_host[idx], c_expected[idx]);
+        sample!(
+            "c[{}] = {:.1} (expected {:.1})",
+            idx,
+            c_host[idx],
+            c_expected[idx]
+        );
     }
     println!();
     println!("Sentinel check:");
     for &idx in &[1000, 1010, 1023] {
-        println!("  c[{}] = {:.1} (expected sentinel {:.1})", idx, c_host[idx], SENTINEL);
+        sample!(
+            "c[{}] = {:.1} (expected sentinel {:.1})",
+            idx,
+            c_host[idx],
+            SENTINEL
+        );
     }
 
     Ok(())

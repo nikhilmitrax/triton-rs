@@ -5,8 +5,8 @@ members = [
     "triton-dsl-macro",
     "triton-backend",
     "triton-sys",
-    "triton-runner",
     "examples",
+    "triton-tests",
 ]
 
 [workspace.package]
