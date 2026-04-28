@@ -20,8 +20,8 @@
 //! cargo test -p triton-tests test_add_f32 -- --ignored
 //! ```
 //!
-//! All tests are `#[ignore]` by default so `cargo test` works on CI
-//! without a GPU.
+//! GPU launch tests are `#[ignore]` by default so `cargo test` works on
+//! CI without a GPU. Compile-only tests may run normally.
 
 // Test modules
 #[cfg(test)]
@@ -33,6 +33,10 @@ mod test_cast;
 #[cfg(test)]
 mod test_compare_op;
 #[cfg(test)]
+mod test_dtype_mapping;
+#[cfg(test)]
+mod test_grid_3d;
+#[cfg(test)]
 mod test_memory;
 #[cfg(test)]
 mod test_reduce;
@@ -40,6 +44,8 @@ mod test_reduce;
 mod test_select;
 #[cfg(test)]
 mod test_tensor_create;
+#[cfg(test)]
+mod test_tensor_descriptor;
 #[cfg(test)]
 mod test_unary_op;
 

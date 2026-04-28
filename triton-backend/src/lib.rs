@@ -103,8 +103,15 @@ pub fn compile_triton_mlir(
         compute_capability,
     );
 
-    let result = triton_sys::compile_triton_mlir(mlir, num_warps, num_stages, compute_capability)
-        .map_err(|e| TritonError::CompilationFailed(e.to_string()))?;
+    let result =
+        match triton_sys::compile_triton_mlir(mlir, num_warps, num_stages, compute_capability) {
+            Ok(result) => result,
+            Err(e) => {
+                return Err(TritonError::CompilationFailed(
+                    error::format_compilation_error(mlir, &e.to_string()),
+                ));
+            }
+        };
 
     tracing::info!(
         "PTX compilation successful ({} bytes, shared_mem={} bytes, kernel='{}')",
@@ -113,6 +120,22 @@ pub fn compile_triton_mlir(
         result.kernel_name,
     );
     Ok(result)
+}
+
+/// Parse and verify Triton-dialect MLIR without lowering it to PTX.
+///
+/// This uses the native Triton/MLIR parser and verifier, so it catches dialect
+/// syntax/type issues while avoiding CUDA device access, libdevice lookup, and
+/// NVPTX code generation.
+pub fn validate_triton_mlir(mlir: &str) -> Result<(), TritonError> {
+    tracing::info!("Validating Triton MLIR ({} bytes)", mlir.len());
+
+    match triton_sys::validate_triton_mlir(mlir) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(TritonError::CompilationFailed(
+            error::format_compilation_error(mlir, &e.to_string()),
+        )),
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -404,9 +427,11 @@ macro_rules! __autotune_launch_one {
         @stages $stages:expr,
         @remaining {}
     ) => {
-        $kernel ::< $( $cv ),* >::launch(
+        $kernel ::< $( $cv ),* >::launch_with_config(
             $stream,
             $gx, $gy, $gz,
+            $warps as i32,
+            $stages as i32,
             $( $arg ),*
         )
     };
@@ -485,4 +510,77 @@ macro_rules! __autotune_launch_one {
             @remaining { $( $rest_p : $rest_v ),* }
         )
     };
+}
+
+#[cfg(test)]
+mod macro_tests {
+    #[derive(Debug, PartialEq, Eq)]
+    struct LaunchRecord {
+        block: i32,
+        grid: (u32, u32, u32),
+        num_warps: i32,
+        num_stages: i32,
+    }
+
+    struct __AutotuneForwardLauncher<const BLOCK: i32>;
+
+    impl<const BLOCK: i32> __AutotuneForwardLauncher<BLOCK> {
+        fn launch_with_config(
+            _stream: &(),
+            grid_x: u32,
+            grid_y: u32,
+            grid_z: u32,
+            num_warps: i32,
+            num_stages: i32,
+        ) -> Result<LaunchRecord, ::cudarc::driver::DriverError> {
+            Ok(LaunchRecord {
+                block: BLOCK,
+                grid: (grid_x, grid_y, grid_z),
+                num_warps,
+                num_stages,
+            })
+        }
+    }
+
+    #[test]
+    fn autotune_launch_one_forwards_warps_and_stages() {
+        let record = crate::__autotune_launch_one!(
+            @kernel __AutotuneForwardLauncher,
+            @stream &(),
+            @grid (7u32, 8u32, 9u32),
+            @args (),
+            @all_params { BLOCK: 128, num_warps: 8, num_stages: 5 },
+            @const_params {},
+            @warps 4i32,
+            @stages 3i32,
+            @remaining { BLOCK: 128, num_warps: 8, num_stages: 5 }
+        )
+        .unwrap();
+
+        assert_eq!(
+            record,
+            LaunchRecord {
+                block: 128,
+                grid: (7, 8, 9),
+                num_warps: 8,
+                num_stages: 5,
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod compile_error_tests {
+    #[test]
+    fn invalid_mlir_errors_include_source_context() {
+        let err = match crate::compile_triton_mlir("module {\n  this is invalid\n}\n", 4, 3, 80) {
+            Ok(_) => panic!("malformed MLIR should fail during parsing"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+
+        assert!(message.contains("triton-rs-kernel.mlir:2:"));
+        assert!(message.contains("Generated MLIR context:"));
+        assert!(message.contains("> 2 |   this is invalid"));
+    }
 }

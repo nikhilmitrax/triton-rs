@@ -39,6 +39,13 @@ mod ffi {
             num_stages: i32,
             compute_capability: i32,
         ) -> Result<CompilationResult>;
+
+        /// Parse and verify Triton-dialect MLIR without running lowering passes.
+        ///
+        /// This is useful for compile-only tests that need to validate native
+        /// Triton dialect syntax but should not require CUDA hardware, libdevice,
+        /// or PTX code generation.
+        fn validate_triton_mlir(mlir_text: &str) -> Result<()>;
     }
 }
 
@@ -58,4 +65,45 @@ pub fn compile_triton_mlir(
     compute_capability: i32,
 ) -> Result<CompilationResult, cxx::Exception> {
     ffi::compile_triton_mlir(mlir, num_warps, num_stages, compute_capability)
+}
+
+/// Parse and verify Triton-dialect MLIR without lowering it to PTX.
+pub fn validate_triton_mlir(mlir: &str) -> Result<(), cxx::Exception> {
+    ffi::validate_triton_mlir(mlir)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn software_pipelining_options_are_forwarded_to_cpp_bridge() {
+        let bridge = include_str!("triton_bridge.cpp");
+
+        assert!(!bridge.contains("(void)num_stages"));
+        assert!(bridge.contains("latencyOptions.numStages = num_stages;"));
+        assert!(bridge.contains("createTritonGPUAssignLatencies(latencyOptions)"));
+        assert!(bridge.contains("createTritonGPUScheduleLoops()"));
+        assert!(bridge.contains("pipelineOptions.numStages = num_stages;"));
+        assert!(bridge.contains("createTritonGPUPipeline(pipelineOptions)"));
+    }
+
+    #[test]
+    fn tensor_descriptor_lowering_is_included_in_cpp_bridge_pipeline() {
+        let bridge = include_str!("triton_bridge.cpp");
+
+        assert!(bridge.contains("createTritonRewriteTensorDescriptorToPointer()"));
+        assert!(bridge.contains("kComputeCapability / 10 < 9"));
+        assert!(bridge.contains("createTritonNvidiaGPUOptimizeDescriptorEncodingPass()"));
+        assert!(bridge.contains("createTritonNvidiaGPUTMALoweringPass()"));
+        assert!(bridge.contains("kComputeCapability / 10 >= 9"));
+    }
+
+    #[test]
+    fn pass_pipeline_diagnostics_are_preserved_in_cpp_bridge() {
+        let bridge = include_str!("triton_bridge.cpp");
+
+        assert!(bridge.contains("Pass diagnostics:"));
+        assert!(bridge.contains("Triton MLIR pass pipeline failed."));
+        assert!(bridge.contains("mlir_diagnostics"));
+        assert!(bridge.contains("Module state:"));
+    }
 }

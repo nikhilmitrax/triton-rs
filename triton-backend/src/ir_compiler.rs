@@ -6,7 +6,7 @@
 //! Key design: every `emit_expr` call returns `(ssa_id, Type)` so we can
 //! propagate tensor shapes through operations and emit correctly-typed MLIR.
 use std::collections::HashMap;
-use triton_core::ir::{Arg, Expr, KernelAST, Op, Statement, Type};
+use triton_core::ir::{Arg, Expr, KernelAST, Op, SourceLocation, Statement, Type};
 
 pub struct MlirCompiler {
     buf: String,
@@ -79,6 +79,11 @@ impl MlirCompiler {
             Type::I64 => "i64".into(),
             Type::F16 => "f16".into(),
             Type::BF16 => "bf16".into(),
+            Type::F8E5M2 => "f8E5M2".into(),
+            Type::F8E5M2FNUZ => "f8E5M2FNUZ".into(),
+            Type::F8E4M3FN => "f8E4M3FN".into(),
+            Type::F8E4M3FNUZ => "f8E4M3FNUZ".into(),
+            Type::F8E4M3B11FNUZ => "f8E4M3B11FNUZ".into(),
             Type::F32 => "f32".into(),
             Type::F64 => "f64".into(),
             Type::Ptr(inner, addrspace) => {
@@ -97,6 +102,10 @@ impl MlirCompiler {
                 };
                 format!("tensor<{}{}>", shape_prefix, self.type_to_mlir(inner))
             }
+            Type::TensorDesc(shape, inner) => {
+                let block_ty = self.type_to_mlir(&Type::Tensor(shape.clone(), inner.clone()));
+                format!("!tt.tensordesc<{}>", block_ty)
+            }
             Type::Void => "void".into(),
         }
     }
@@ -105,6 +114,7 @@ impl MlirCompiler {
     fn elem_type(ty: &Type) -> &Type {
         match ty {
             Type::Tensor(_, inner) => inner,
+            Type::TensorDesc(_, inner) => inner,
             other => other,
         }
     }
@@ -113,6 +123,7 @@ impl MlirCompiler {
     fn tensor_shape(ty: &Type) -> &[usize] {
         match ty {
             Type::Tensor(shape, _) => shape,
+            Type::TensorDesc(shape, _) => shape,
             _ => &[],
         }
     }
@@ -120,9 +131,87 @@ impl MlirCompiler {
     /// Check if a type is float (or tensor of float).
     fn is_float_type(ty: &Type) -> bool {
         match ty {
-            Type::F32 | Type::F16 | Type::BF16 | Type::F64 => true,
+            Type::F32
+            | Type::F16
+            | Type::BF16
+            | Type::F8E5M2
+            | Type::F8E5M2FNUZ
+            | Type::F8E4M3FN
+            | Type::F8E4M3FNUZ
+            | Type::F8E4M3B11FNUZ
+            | Type::F64 => true,
             Type::Tensor(_, inner) => Self::is_float_type(inner),
             _ => false,
+        }
+    }
+
+    fn is_fp8_type(ty: &Type) -> bool {
+        match ty {
+            Type::F8E5M2
+            | Type::F8E5M2FNUZ
+            | Type::F8E4M3FN
+            | Type::F8E4M3FNUZ
+            | Type::F8E4M3B11FNUZ => true,
+            Type::Tensor(_, inner) => Self::is_fp8_type(inner),
+            _ => false,
+        }
+    }
+
+    fn op_symbol(op: &Op) -> &'static str {
+        match op {
+            Op::Add => "+",
+            Op::Sub => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+            Op::Rem => "%",
+            Op::BitAnd => "&",
+            Op::BitOr => "|",
+            Op::BitXor => "^",
+            Op::Shl => "<<",
+            Op::Shr => ">>",
+            Op::Eq => "==",
+            Op::Neq => "!=",
+            Op::Lt => "<",
+            Op::Lte => "<=",
+            Op::Gt => ">",
+            Op::Gte => ">=",
+        }
+    }
+
+    /// Return the storage width for scalar floating-point types.
+    fn scalar_float_width(ty: &Type) -> Option<usize> {
+        match ty {
+            Type::F8E5M2
+            | Type::F8E5M2FNUZ
+            | Type::F8E4M3FN
+            | Type::F8E4M3FNUZ
+            | Type::F8E4M3B11FNUZ => Some(8),
+            Type::F16 | Type::BF16 => Some(16),
+            Type::F32 => Some(32),
+            Type::F64 => Some(64),
+            _ => None,
+        }
+    }
+
+    fn is_integer_type(ty: &Type) -> bool {
+        matches!(ty, Type::I1 | Type::I32 | Type::I64)
+    }
+
+    fn cast_op_name(src_elem: &Type, target_elem: &Type) -> &'static str {
+        if Self::is_integer_type(src_elem) && Self::scalar_float_width(target_elem).is_some() {
+            return "arith.sitofp";
+        }
+        if Self::scalar_float_width(src_elem).is_some() && Self::is_integer_type(target_elem) {
+            return "arith.fptosi";
+        }
+
+        match (
+            Self::scalar_float_width(src_elem),
+            Self::scalar_float_width(target_elem),
+        ) {
+            (Some(src_width), Some(target_width)) if target_width < src_width => "arith.truncf",
+            (Some(src_width), Some(target_width)) if target_width > src_width => "arith.extf",
+            _ => "arith.bitcast",
         }
     }
 
@@ -314,6 +403,82 @@ impl MlirCompiler {
         Self::resolve_const_int(expr)
     }
 
+    fn program_id_axis_char(axis: i64) -> &'static str {
+        match axis {
+            0 => "x",
+            1 => "y",
+            2 => "z",
+            _ => panic!(
+                "triton::program_id axis must be 0, 1, or 2 for x/y/z grid dimensions; got {}",
+                axis
+            ),
+        }
+    }
+
+    fn dot_input_precision_attr(code: i64) -> Option<&'static str> {
+        match code {
+            0 => Some("tf32"),
+            1 => Some("tf32x3"),
+            2 => Some("ieee"),
+            3 => Some("bf16x3"),
+            4 => Some("bf16x6"),
+            _ => None,
+        }
+    }
+
+    fn supported_triton_intrinsics() -> &'static [&'static str] {
+        &[
+            "triton::program_id",
+            "triton::arange",
+            "triton::range",
+            "triton::zeros",
+            "triton::load",
+            "triton::load_masked",
+            "triton::store",
+            "triton::store_masked",
+            "triton::make_tensor_descriptor",
+            "triton::descriptor_load",
+            "triton::descriptor_store",
+            "triton::dot",
+            "triton::dot_with_input_precision",
+            "triton::exp",
+            "triton::log",
+            "triton::sqrt",
+            "triton::sin",
+            "triton::cos",
+            "triton::tanh",
+            "triton::relu",
+            "triton::sigmoid",
+            "triton::maximum",
+            "triton::minimum",
+            "triton::abs",
+            "triton::floor_div",
+            "triton::where_",
+            "triton::where",
+            "triton::atomic_add",
+            "triton::atomic_max",
+            "triton::max",
+            "triton::sum",
+            "triton::debug_barrier",
+        ]
+    }
+
+    fn supported_tensor_methods() -> &'static [&'static str] {
+        &[
+            "expand_dims",
+            "trans",
+            "cast",
+            "splat",
+            "reshape",
+            "reshape_to_1d",
+            "reshape_to_2d",
+            "reshape_to_3d",
+            "permute",
+            "permute_2d",
+            "permute_3d",
+        ]
+    }
+
     /// Broadcast two shapes: numpy-style broadcasting.
     /// Returns the broadcast result shape, or None if incompatible.
     fn broadcast_shapes(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
@@ -347,6 +512,10 @@ impl MlirCompiler {
 
     fn emit_stmt(&mut self, stmt: &Statement) {
         match stmt {
+            Statement::WithSourceLocation(inner, loc) => {
+                self.emit_source_location(loc);
+                self.emit_stmt(inner);
+            }
             Statement::Let(name, expr, _ty_opt) => {
                 let (ssa, ty) = self.emit_expr(expr);
                 self.var_map.insert(name.clone(), (ssa, ty));
@@ -381,21 +550,27 @@ impl MlirCompiler {
     fn emit_for_loop(&mut self, var_name: &str, expr_iter: &Expr, body: &[Statement]) {
         // 1. Detect mutations
         let mut mutated = std::collections::HashSet::new();
+        fn find_stmt_mutations(stmt: &Statement, mutated: &mut std::collections::HashSet<String>) {
+            match stmt {
+                Statement::Assign(name, _) => {
+                    mutated.insert(name.clone());
+                }
+                Statement::WithSourceLocation(inner, _) => {
+                    find_stmt_mutations(inner, mutated);
+                }
+                Statement::If(_, t, f) => {
+                    find_mutations(t, mutated);
+                    find_mutations(f, mutated);
+                }
+                Statement::For(_, _, b) | Statement::While(_, b) => {
+                    find_mutations(b, mutated);
+                }
+                _ => {}
+            }
+        }
         fn find_mutations(stmts: &[Statement], mutated: &mut std::collections::HashSet<String>) {
             for stmt in stmts {
-                match stmt {
-                    Statement::Assign(name, _) => {
-                        mutated.insert(name.clone());
-                    }
-                    Statement::If(_, t, f) => {
-                        find_mutations(t, mutated);
-                        find_mutations(f, mutated);
-                    }
-                    Statement::For(_, _, b) | Statement::While(_, b) => {
-                        find_mutations(b, mutated);
-                    }
-                    _ => {}
-                }
+                find_stmt_mutations(stmt, mutated);
             }
         }
         find_mutations(body, &mut mutated);
@@ -540,21 +715,27 @@ impl MlirCompiler {
         let cond_ssa = self.emit_expr(cond).0;
 
         let mut mutated = std::collections::HashSet::new();
+        fn find_stmt_mutations(stmt: &Statement, mutated: &mut std::collections::HashSet<String>) {
+            match stmt {
+                Statement::Assign(name, _) => {
+                    mutated.insert(name.clone());
+                }
+                Statement::WithSourceLocation(inner, _) => {
+                    find_stmt_mutations(inner, mutated);
+                }
+                Statement::If(_, t, f) => {
+                    find_mutations(t, mutated);
+                    find_mutations(f, mutated);
+                }
+                Statement::For(_, _, b) | Statement::While(_, b) => {
+                    find_mutations(b, mutated);
+                }
+                _ => {}
+            }
+        }
         fn find_mutations(stmts: &[Statement], mutated: &mut std::collections::HashSet<String>) {
             for stmt in stmts {
-                match stmt {
-                    Statement::Assign(name, _) => {
-                        mutated.insert(name.clone());
-                    }
-                    Statement::If(_, t, f) => {
-                        find_mutations(t, mutated);
-                        find_mutations(f, mutated);
-                    }
-                    Statement::For(_, _, b) | Statement::While(_, b) => {
-                        find_mutations(b, mutated);
-                    }
-                    _ => {}
-                }
+                find_stmt_mutations(stmt, mutated);
             }
         }
         find_mutations(then_body, &mut mutated);
@@ -714,6 +895,11 @@ impl MlirCompiler {
                         17 => Type::BF16,
                         32 => Type::F32,
                         64 => Type::F64,
+                        852 => Type::F8E5M2,
+                        853 => Type::F8E5M2FNUZ,
+                        843 => Type::F8E4M3FN,
+                        844 => Type::F8E4M3FNUZ,
+                        845 => Type::F8E4M3B11FNUZ,
                         320 => Type::I32,
                         640 => Type::I64,
                         _ => Type::F32,
@@ -725,26 +911,43 @@ impl MlirCompiler {
                     }
                     _ => target_elem.clone(),
                 };
-                // Select the MLIR cast op based on source / target element types
+                // Triton uses tt.fp_to_fp for FP8 float conversions; arith.truncf/extf
+                // are only valid for builtin floating-point types.
                 let src_elem = Self::elem_type(&recv_ty);
-                let op_name = match (src_elem, &target_elem) {
-                    (Type::I32, Type::F32) | (Type::I32, Type::F16) => "arith.sitofp",
-                    (Type::F32, Type::I32) | (Type::F16, Type::I32) => "arith.fptosi",
-                    (Type::F32, Type::F16) => "arith.truncf",
-                    (Type::F16, Type::F32) => "arith.extf",
-                    (Type::F32, Type::BF16) => "arith.truncf",
-                    (Type::BF16, Type::F32) => "arith.extf",
-                    _ => "arith.bitcast",
-                };
                 let ssa = self.next_ssa();
-                self.push_line(&format!(
-                    "{} = {} {} : {} to {}",
-                    ssa,
-                    op_name,
-                    recv_ssa,
-                    self.type_to_mlir(&recv_ty),
-                    self.type_to_mlir(&target_ty)
-                ));
+                let fp8_float_cast = (Self::is_fp8_type(src_elem)
+                    || Self::is_fp8_type(&target_elem))
+                    && Self::scalar_float_width(src_elem).is_some()
+                    && Self::scalar_float_width(&target_elem).is_some();
+                if fp8_float_cast {
+                    let rounding = match (
+                        Self::scalar_float_width(src_elem),
+                        Self::scalar_float_width(&target_elem),
+                    ) {
+                        (Some(src_width), Some(target_width)) if target_width < src_width => {
+                            ", rounding = rtne"
+                        }
+                        _ => "",
+                    };
+                    self.push_line(&format!(
+                        "{} = tt.fp_to_fp {}{} : {} -> {}",
+                        ssa,
+                        recv_ssa,
+                        rounding,
+                        self.type_to_mlir(&recv_ty),
+                        self.type_to_mlir(&target_ty)
+                    ));
+                } else {
+                    let op_name = Self::cast_op_name(src_elem, &target_elem);
+                    self.push_line(&format!(
+                        "{} = {} {} : {} to {}",
+                        ssa,
+                        op_name,
+                        recv_ssa,
+                        self.type_to_mlir(&recv_ty),
+                        self.type_to_mlir(&target_ty)
+                    ));
+                }
                 (ssa, target_ty)
             }
             "splat" => {
@@ -806,8 +1009,12 @@ impl MlirCompiler {
                 (ssa, result_ty)
             }
             _ => {
-                // Unknown method — pass through
-                (format!("/* unsupported method: {} */", method), Type::Void)
+                panic!(
+                    "unsupported tensor method `.{}()` in Rust DSL MLIR generation; \
+                     supported tensor methods include: {}",
+                    method,
+                    Self::supported_tensor_methods().join(", ")
+                );
             }
         }
     }
@@ -832,6 +1039,231 @@ impl MlirCompiler {
                 }) as usize
             })
             .collect()
+    }
+
+    fn expect_array_arg<'a>(expr: &'a Expr, intrinsic: &str, arg_name: &str) -> &'a [Expr] {
+        match expr {
+            Expr::Call(name, elems) if name == "__array" => elems,
+            _ => panic!(
+                "{}: `{}` must be an array or slice literal, e.g. `&[M, N]`",
+                intrinsic, arg_name
+            ),
+        }
+    }
+
+    fn emit_expr_as_i32(&mut self, expr: &Expr, intrinsic: &str, arg_name: &str) -> String {
+        let (ssa, ty) = self.emit_expr(expr);
+        match ty {
+            Type::I32 => ssa,
+            Type::I64 => {
+                let narrowed = self.next_ssa();
+                self.push_line(&format!("{} = arith.trunci {} : i64 to i32", narrowed, ssa));
+                narrowed
+            }
+            other => panic!(
+                "{}: `{}` entries must lower to i32-compatible integer values, got {:?}",
+                intrinsic, arg_name, other
+            ),
+        }
+    }
+
+    fn emit_expr_as_i64(&mut self, expr: &Expr, intrinsic: &str, arg_name: &str) -> String {
+        if let Some(v) = Self::resolve_const_int(expr) {
+            return self.emit_scalar_constant(&Type::I64, &v.to_string());
+        }
+
+        let (ssa, ty) = self.emit_expr(expr);
+        match ty {
+            Type::I64 => ssa,
+            Type::I32 => {
+                let widened = self.next_ssa();
+                self.push_line(&format!("{} = arith.extsi {} : i32 to i64", widened, ssa));
+                widened
+            }
+            other => panic!(
+                "{}: `{}` entries must lower to i64-compatible integer values, got {:?}",
+                intrinsic, arg_name, other
+            ),
+        }
+    }
+
+    fn resolve_block_shape(block_shape_args: &[Expr], intrinsic: &str) -> Vec<usize> {
+        if block_shape_args.is_empty() {
+            panic!("{}: `block_shape` must not be empty", intrinsic);
+        }
+
+        block_shape_args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                let dim = Self::resolve_const_int(arg).unwrap_or_else(|| {
+                    panic!(
+                        "{}: block_shape dimension {} must be a compile-time constant",
+                        intrinsic, i
+                    )
+                });
+                if dim <= 0 {
+                    panic!(
+                        "{}: block_shape dimension {} must be positive, got {}",
+                        intrinsic, i, dim
+                    );
+                }
+                dim as usize
+            })
+            .collect()
+    }
+
+    fn emit_make_tensor_descriptor(&mut self, args: &[Expr]) -> (String, Type) {
+        const INTRINSIC: &str = "triton::make_tensor_descriptor";
+        if args.len() != 4 {
+            panic!(
+                "{} expects 4 arguments: base, shape, strides, block_shape; got {}",
+                INTRINSIC,
+                args.len()
+            );
+        }
+
+        let (base_ssa, base_ty) = self.emit_expr(&args[0]);
+        let elem_ty = match &base_ty {
+            Type::Ptr(inner, _) => *inner.clone(),
+            other => panic!(
+                "{}: `base` must be a pointer-like Tensor argument, got {:?}",
+                INTRINSIC, other
+            ),
+        };
+
+        let shape_args = Self::expect_array_arg(&args[1], INTRINSIC, "shape");
+        let stride_args = Self::expect_array_arg(&args[2], INTRINSIC, "strides");
+        let block_shape_args = Self::expect_array_arg(&args[3], INTRINSIC, "block_shape");
+
+        if shape_args.len() != stride_args.len() || shape_args.len() != block_shape_args.len() {
+            panic!(
+                "{}: shape, strides, and block_shape must have the same rank; got {}, {}, {}",
+                INTRINSIC,
+                shape_args.len(),
+                stride_args.len(),
+                block_shape_args.len()
+            );
+        }
+
+        let shape_ssas: Vec<String> = shape_args
+            .iter()
+            .map(|arg| self.emit_expr_as_i32(arg, INTRINSIC, "shape"))
+            .collect();
+        let stride_ssas: Vec<String> = stride_args
+            .iter()
+            .map(|arg| self.emit_expr_as_i64(arg, INTRINSIC, "strides"))
+            .collect();
+        let block_shape = Self::resolve_block_shape(block_shape_args, INTRINSIC);
+        let desc_ty = Type::TensorDesc(block_shape, Box::new(elem_ty));
+        let ssa = self.next_ssa();
+        self.push_line(&format!(
+            "{} = tt.make_tensor_descriptor {}, [{}], [{}] : {}, {}",
+            ssa,
+            base_ssa,
+            shape_ssas.join(", "),
+            stride_ssas.join(", "),
+            self.type_to_mlir(&base_ty),
+            self.type_to_mlir(&desc_ty)
+        ));
+        (ssa, desc_ty)
+    }
+
+    fn emit_descriptor_load(&mut self, args: &[Expr]) -> (String, Type) {
+        const INTRINSIC: &str = "triton::descriptor_load";
+        if args.len() != 2 {
+            panic!(
+                "{} expects 2 arguments: descriptor, offsets; got {}",
+                INTRINSIC,
+                args.len()
+            );
+        }
+
+        let (desc_ssa, desc_ty) = self.emit_expr(&args[0]);
+        let offsets = Self::expect_array_arg(&args[1], INTRINSIC, "offsets");
+        let (block_shape, elem_ty) = match &desc_ty {
+            Type::TensorDesc(shape, elem) => (shape.clone(), elem.clone()),
+            other => panic!(
+                "{}: first argument must be a TensorDescriptor, got {:?}",
+                INTRINSIC, other
+            ),
+        };
+        if offsets.len() != block_shape.len() {
+            panic!(
+                "{}: offsets rank {} does not match descriptor rank {}",
+                INTRINSIC,
+                offsets.len(),
+                block_shape.len()
+            );
+        }
+
+        let offset_ssas: Vec<String> = offsets
+            .iter()
+            .map(|arg| self.emit_expr_as_i32(arg, INTRINSIC, "offsets"))
+            .collect();
+        let result_ty = Type::Tensor(block_shape, elem_ty);
+        let ssa = self.next_ssa();
+        self.push_line(&format!(
+            "{} = tt.descriptor_load {}[{}] : {} -> {}",
+            ssa,
+            desc_ssa,
+            offset_ssas.join(", "),
+            self.type_to_mlir(&desc_ty),
+            self.type_to_mlir(&result_ty)
+        ));
+        (ssa, result_ty)
+    }
+
+    fn emit_descriptor_store(&mut self, args: &[Expr]) -> (String, Type) {
+        const INTRINSIC: &str = "triton::descriptor_store";
+        if args.len() != 3 {
+            panic!(
+                "{} expects 3 arguments: descriptor, offsets, value; got {}",
+                INTRINSIC,
+                args.len()
+            );
+        }
+
+        let (desc_ssa, desc_ty) = self.emit_expr(&args[0]);
+        let offsets = Self::expect_array_arg(&args[1], INTRINSIC, "offsets");
+        let (block_shape, elem_ty) = match &desc_ty {
+            Type::TensorDesc(shape, elem) => (shape.clone(), elem.clone()),
+            other => panic!(
+                "{}: first argument must be a TensorDescriptor, got {:?}",
+                INTRINSIC, other
+            ),
+        };
+        if offsets.len() != block_shape.len() {
+            panic!(
+                "{}: offsets rank {} does not match descriptor rank {}",
+                INTRINSIC,
+                offsets.len(),
+                block_shape.len()
+            );
+        }
+
+        let offset_ssas: Vec<String> = offsets
+            .iter()
+            .map(|arg| self.emit_expr_as_i32(arg, INTRINSIC, "offsets"))
+            .collect();
+        let (value_ssa, value_ty) = self.emit_expr(&args[2]);
+        let expected_value_ty = Type::Tensor(block_shape, elem_ty);
+        if value_ty != expected_value_ty {
+            panic!(
+                "{}: value type {:?} does not match descriptor block type {:?}",
+                INTRINSIC, value_ty, expected_value_ty
+            );
+        }
+
+        self.push_line(&format!(
+            "tt.descriptor_store {}[{}], {} : {}, {}",
+            desc_ssa,
+            offset_ssas.join(", "),
+            value_ssa,
+            self.type_to_mlir(&desc_ty),
+            self.type_to_mlir(&value_ty)
+        ));
+        (String::new(), Type::Void)
     }
 
     // ── Function calls ──────────────────────────────────────────────────
@@ -862,11 +1294,7 @@ impl MlirCompiler {
             "triton::program_id" => {
                 let ssa = self.next_ssa();
                 let axis_val = args.first().and_then(Self::resolve_int).unwrap_or(0);
-                let axis_char = match axis_val {
-                    0 => "x",
-                    1 => "y",
-                    _ => "z",
-                };
+                let axis_char = Self::program_id_axis_char(axis_val);
                 self.push_line(&format!("{} = tt.get_program_id {} : i32", ssa, axis_char));
                 (ssa, Type::I32)
             }
@@ -995,10 +1423,34 @@ impl MlirCompiler {
                 ));
                 (String::new(), Type::Void)
             }
-            "triton::dot" => {
+            "triton::make_tensor_descriptor" => self.emit_make_tensor_descriptor(args),
+            "triton::descriptor_load" => self.emit_descriptor_load(args),
+            "triton::descriptor_store" => self.emit_descriptor_store(args),
+            "triton::dot" | "triton::dot_with_input_precision" => {
+                let input_precision = if func_name == "triton::dot_with_input_precision" {
+                    let code = args
+                        .get(3)
+                        .and_then(Self::resolve_const_int)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "triton::dot_with_input_precision requires a compile-time \
+                                 triton::InputPrecision variant as its fourth argument"
+                            )
+                        });
+                    Some(Self::dot_input_precision_attr(code).unwrap_or_else(|| {
+                        panic!(
+                            "unsupported triton::InputPrecision code {}; expected Tf32, \
+                             Tf32x3, Ieee, Bf16x3, or Bf16x6",
+                            code
+                        )
+                    }))
+                } else {
+                    None
+                };
+
                 let mut arg_ssas = Vec::new();
                 let mut arg_tys = Vec::new();
-                for arg in args {
+                for arg in args.iter().take(3) {
                     let (s, t) = self.emit_expr(arg);
                     arg_ssas.push(s);
                     arg_tys.push(t);
@@ -1011,12 +1463,16 @@ impl MlirCompiler {
                 let a_ty_str = self.type_to_mlir(a_ty);
                 let b_ty_str = self.type_to_mlir(b_ty);
                 let c_ty_str = self.type_to_mlir(c_ty);
+                let precision_attr = input_precision
+                    .map(|precision| format!(", inputPrecision = {}", precision))
+                    .unwrap_or_default();
                 self.push_line(&format!(
-                    "{} = tt.dot {}, {}, {} : {} * {} -> {}",
+                    "{} = tt.dot {}, {}, {}{} : {} * {} -> {}",
                     ssa,
                     arg_ssas[0],
                     arg_ssas[1],
                     arg_ssas.get(2).unwrap_or(&arg_ssas[0]),
+                    precision_attr,
                     a_ty_str,
                     b_ty_str,
                     c_ty_str
@@ -1449,20 +1905,12 @@ impl MlirCompiler {
                 (String::new(), Type::Void)
             }
             _ => {
-                // Generic triton function — emit as-is
-                let mut arg_ssas = Vec::new();
-                for arg in args {
-                    let (s, _) = self.emit_expr(arg);
-                    arg_ssas.push(s);
-                }
-                let ssa = self.next_ssa();
-                self.push_line(&format!(
-                    "{} = /* unsupported triton intrinsic: {} */ {}",
-                    ssa,
+                panic!(
+                    "unsupported Triton intrinsic `{}` in Rust DSL MLIR generation; \
+                     supported intrinsics include: {}",
                     func_name,
-                    arg_ssas.join(", ")
-                ));
-                (ssa, Type::F32)
+                    Self::supported_triton_intrinsics().join(", ")
+                );
             }
         }
     }
@@ -1745,6 +2193,15 @@ impl MlirCompiler {
             Coercion::None => {}
         }
 
+        if Self::is_fp8_type(&lhs_ty) || Self::is_fp8_type(&rhs_ty) {
+            panic!(
+                "FP8 binary operation `{}` is not supported yet in Rust DSL MLIR generation.\n\
+                 FP8 types are currently storage and cast types only; cast FP8 inputs to f32 \
+                 or f16 before arithmetic/comparison and cast the result back to FP8 for storage.",
+                Self::op_symbol(op)
+            );
+        }
+
         let ty_str = self.type_to_mlir(&ret_ty);
         let is_int = matches!(Self::elem_type(&ret_ty), Type::I32 | Type::I64 | Type::I1);
 
@@ -1891,6 +2348,16 @@ impl MlirCompiler {
         self.buf.push('\n');
     }
 
+    /// Emit a generated-MLIR comment that lets backend diagnostics point back
+    /// to the Rust DSL statement that produced following operations.
+    fn emit_source_location(&mut self, loc: &SourceLocation) {
+        let file = loc.file.replace(['\r', '\n'], " ");
+        self.push_line(&format!(
+            "// triton-rs-source: {}:{}:{}",
+            file, loc.line, loc.column
+        ));
+    }
+
     /// Push a raw (pre-indented) line to the buffer. Used for multi-line constructs.
     fn push_raw_line(&mut self, text: &str) {
         // Indent each line of the text
@@ -1977,6 +2444,62 @@ mod tests {
         })
     }
 
+    fn compile_dot_input_precision(code: i64) -> String {
+        MlirCompiler::new().compile(&KernelAST {
+            name: "dot_precision_test".into(),
+            constexprs: vec![],
+            args: vec![
+                Arg {
+                    name: "a".into(),
+                    ty: Type::Tensor(vec![16, 16], Box::new(Type::F32)),
+                },
+                Arg {
+                    name: "b".into(),
+                    ty: Type::Tensor(vec![16, 16], Box::new(Type::F32)),
+                },
+                Arg {
+                    name: "c".into(),
+                    ty: Type::Tensor(vec![16, 16], Box::new(Type::F32)),
+                },
+            ],
+            body: vec![Statement::Let(
+                "out".into(),
+                Expr::Call(
+                    "triton::dot_with_input_precision".into(),
+                    vec![
+                        Expr::Var("a".into()),
+                        Expr::Var("b".into()),
+                        Expr::Var("c".into()),
+                        Expr::Int(code),
+                    ],
+                ),
+                None,
+            )],
+            dependencies: vec![],
+        })
+    }
+
+    fn compile_cast_to(target_code: i64, input_ty: Type) -> String {
+        MlirCompiler::new().compile(&KernelAST {
+            name: "cast_test".into(),
+            constexprs: vec![],
+            args: vec![Arg {
+                name: "x".into(),
+                ty: Type::Tensor(vec![16], Box::new(input_ty)),
+            }],
+            body: vec![Statement::Let(
+                "out".into(),
+                Expr::MethodCall(
+                    Box::new(Expr::Var("x".into())),
+                    "cast".into(),
+                    vec![Expr::Int(target_code)],
+                ),
+                None,
+            )],
+            dependencies: vec![],
+        })
+    }
+
     #[test]
     fn test_mlir_compiler() {
         let ast = KernelAST {
@@ -2007,6 +2530,336 @@ mod tests {
         assert!(mlir.contains("arith.constant 1 : i32"));
         assert!(mlir.contains("arith.addi %arg0, %0 : i32"));
         assert!(mlir.contains("tt.return"));
+    }
+
+    #[test]
+    fn emits_rust_source_location_comments() {
+        let mlir = compile_test_kernel(vec![Statement::WithSourceLocation(
+            Box::new(Statement::Let("x".into(), Expr::Int(1), None)),
+            SourceLocation {
+                file: "src/kernel.rs".into(),
+                line: 12,
+                column: 9,
+            },
+        )]);
+
+        assert!(mlir.contains("// triton-rs-source: src/kernel.rs:12:9"));
+        assert!(mlir.contains("arith.constant 1 : i32"));
+    }
+
+    #[test]
+    fn unsupported_triton_intrinsic_panics_with_supported_list() {
+        let result = std::panic::catch_unwind(|| {
+            compile_test_kernel(vec![Statement::Let(
+                "out".into(),
+                Expr::Call("triton::not_real".into(), vec![]),
+                None,
+            )])
+        });
+
+        let panic_payload = result.expect_err("unsupported intrinsic should panic");
+        let message = panic_payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+            .expect("panic payload should be string-like");
+
+        assert!(
+            message.contains("unsupported Triton intrinsic `triton::not_real`"),
+            "missing unsupported intrinsic name in panic:\n{}",
+            message
+        );
+        assert!(
+            message.contains("supported intrinsics include:"),
+            "missing supported intrinsic list in panic:\n{}",
+            message
+        );
+        assert!(
+            message.contains("triton::load") && message.contains("triton::debug_barrier"),
+            "supported intrinsic list is unexpectedly incomplete:\n{}",
+            message
+        );
+    }
+
+    #[test]
+    fn unsupported_tensor_method_panics_with_supported_list() {
+        let result = std::panic::catch_unwind(|| {
+            MlirCompiler::new().compile(&KernelAST {
+                name: "bad_method_test".into(),
+                constexprs: vec![],
+                args: vec![Arg {
+                    name: "x".into(),
+                    ty: Type::Tensor(vec![16], Box::new(Type::F32)),
+                }],
+                body: vec![Statement::Let(
+                    "out".into(),
+                    Expr::MethodCall(Box::new(Expr::Var("x".into())), "not_real".into(), vec![]),
+                    None,
+                )],
+                dependencies: vec![],
+            })
+        });
+
+        let panic_payload = result.expect_err("unsupported tensor method should panic");
+        let message = panic_payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+            .expect("panic payload should be string-like");
+
+        assert!(
+            message.contains("unsupported tensor method `.not_real()`"),
+            "missing unsupported method name in panic:\n{}",
+            message
+        );
+        assert!(
+            message.contains("supported tensor methods include:"),
+            "missing supported method list in panic:\n{}",
+            message
+        );
+        assert!(
+            message.contains("reshape_to_2d") && message.contains("permute_3d"),
+            "supported method list is unexpectedly incomplete:\n{}",
+            message
+        );
+    }
+
+    #[test]
+    fn test_dot_input_precision_mlir_attrs() {
+        for (code, attr) in [
+            (0, "tf32"),
+            (1, "tf32x3"),
+            (2, "ieee"),
+            (3, "bf16x3"),
+            (4, "bf16x6"),
+        ] {
+            let mlir = compile_dot_input_precision(code);
+            assert!(
+                mlir.contains(&format!("inputPrecision = {}", attr)),
+                "Expected inputPrecision = {} in MLIR:\n{}",
+                attr,
+                mlir
+            );
+        }
+    }
+
+    #[test]
+    fn test_fp8_cast_target_codes_emit_fp_to_fp_with_rounding() {
+        for (code, mlir_ty) in [
+            (852, "f8E5M2"),
+            (853, "f8E5M2FNUZ"),
+            (843, "f8E4M3FN"),
+            (844, "f8E4M3FNUZ"),
+            (845, "f8E4M3B11FNUZ"),
+        ] {
+            let mlir = compile_cast_to(code, Type::F32);
+            assert!(
+                mlir.contains("tt.fp_to_fp") && mlir.contains("rounding = rtne"),
+                "Expected f32 -> {} to use tt.fp_to_fp with RTNE rounding:\n{}",
+                mlir_ty,
+                mlir
+            );
+            assert!(
+                !mlir.contains("arith.truncf"),
+                "FP8 casts must not lower through arith.truncf:\n{}",
+                mlir
+            );
+            assert!(
+                mlir.contains(&format!("-> tensor<16x{}>", mlir_ty)),
+                "Expected FP8 target type {} in MLIR:\n{}",
+                mlir_ty,
+                mlir
+            );
+        }
+    }
+
+    #[test]
+    fn test_fp8_to_f32_cast_emits_fp_to_fp_without_rounding() {
+        let mlir = compile_cast_to(32, Type::F8E4M3FN);
+        assert!(
+            mlir.contains("tt.fp_to_fp"),
+            "Expected FP8 -> f32 to use tt.fp_to_fp:\n{}",
+            mlir
+        );
+        assert!(
+            !mlir.contains("rounding ="),
+            "FP8 upcasts should not request an FP downcast rounding mode:\n{}",
+            mlir
+        );
+        assert!(
+            !mlir.contains("arith.extf"),
+            "FP8 casts must not lower through arith.extf:\n{}",
+            mlir
+        );
+        assert!(
+            mlir.contains("tensor<16xf8E4M3FN> -> tensor<16xf32>"),
+            "Expected FP8 source and f32 target in MLIR:\n{}",
+            mlir
+        );
+    }
+
+    #[test]
+    fn test_fp8_binary_arithmetic_panics_with_cast_guidance() {
+        let result = std::panic::catch_unwind(|| {
+            MlirCompiler::new().compile(&KernelAST {
+                name: "fp8_arithmetic_test".into(),
+                constexprs: vec![],
+                args: vec![
+                    Arg {
+                        name: "a".into(),
+                        ty: Type::Tensor(vec![16], Box::new(Type::F8E4M3FN)),
+                    },
+                    Arg {
+                        name: "b".into(),
+                        ty: Type::Tensor(vec![16], Box::new(Type::F8E4M3FN)),
+                    },
+                ],
+                body: vec![Statement::Let(
+                    "out".into(),
+                    Expr::BinaryOp(
+                        Op::Add,
+                        Box::new(Expr::Var("a".into())),
+                        Box::new(Expr::Var("b".into())),
+                    ),
+                    None,
+                )],
+                dependencies: vec![],
+            })
+        });
+
+        let panic_payload = result.expect_err("FP8 binary arithmetic should panic");
+        let message = panic_payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+            .expect("panic payload should be string-like");
+
+        assert!(
+            message.contains("FP8 binary operation `+` is not supported yet"),
+            "missing FP8 binary op diagnostic:\n{}",
+            message
+        );
+        assert!(
+            message.contains("cast FP8 inputs to f32 or f16"),
+            "missing cast guidance:\n{}",
+            message
+        );
+    }
+
+    #[test]
+    fn test_make_tensor_descriptor_and_descriptor_load_store_mlir() {
+        let ast = KernelAST {
+            name: "tensor_desc_test".into(),
+            constexprs: vec![],
+            args: vec![
+                Arg {
+                    name: "src".into(),
+                    ty: Type::Ptr(Box::new(Type::F32), 1),
+                },
+                Arg {
+                    name: "dst".into(),
+                    ty: Type::Ptr(Box::new(Type::F32), 1),
+                },
+                Arg {
+                    name: "m".into(),
+                    ty: Type::I32,
+                },
+                Arg {
+                    name: "n".into(),
+                    ty: Type::I32,
+                },
+                Arg {
+                    name: "stride_m".into(),
+                    ty: Type::I64,
+                },
+                Arg {
+                    name: "stride_n".into(),
+                    ty: Type::I64,
+                },
+            ],
+            body: vec![
+                Statement::Let(
+                    "in_desc".into(),
+                    Expr::Call(
+                        "triton::make_tensor_descriptor".into(),
+                        vec![
+                            Expr::Var("src".into()),
+                            Expr::Call(
+                                "__array".into(),
+                                vec![Expr::Var("m".into()), Expr::Var("n".into())],
+                            ),
+                            Expr::Call(
+                                "__array".into(),
+                                vec![Expr::Var("stride_m".into()), Expr::Var("stride_n".into())],
+                            ),
+                            Expr::Call("__array".into(), vec![Expr::Int(16), Expr::Int(32)]),
+                        ],
+                    ),
+                    None,
+                ),
+                Statement::Let(
+                    "tile".into(),
+                    Expr::Call(
+                        "triton::descriptor_load".into(),
+                        vec![
+                            Expr::Var("in_desc".into()),
+                            Expr::Call("__array".into(), vec![Expr::Int(0), Expr::Int(0)]),
+                        ],
+                    ),
+                    None,
+                ),
+                Statement::Let(
+                    "out_desc".into(),
+                    Expr::Call(
+                        "triton::make_tensor_descriptor".into(),
+                        vec![
+                            Expr::Var("dst".into()),
+                            Expr::Call(
+                                "__array".into(),
+                                vec![Expr::Var("m".into()), Expr::Var("n".into())],
+                            ),
+                            Expr::Call(
+                                "__array".into(),
+                                vec![Expr::Var("stride_m".into()), Expr::Var("stride_n".into())],
+                            ),
+                            Expr::Call("__array".into(), vec![Expr::Int(16), Expr::Int(32)]),
+                        ],
+                    ),
+                    None,
+                ),
+                Statement::Expr(Expr::Call(
+                    "triton::descriptor_store".into(),
+                    vec![
+                        Expr::Var("out_desc".into()),
+                        Expr::Call("__array".into(), vec![Expr::Int(0), Expr::Int(0)]),
+                        Expr::Var("tile".into()),
+                    ],
+                )),
+            ],
+            dependencies: vec![],
+        };
+
+        let mlir = MlirCompiler::new().compile(&ast);
+        assert!(
+            mlir.contains("tt.make_tensor_descriptor %arg0, [%arg2, %arg3], [%arg4, %arg5]"),
+            "Expected input tensor descriptor construction in MLIR:\n{}",
+            mlir
+        );
+        assert!(
+            mlir.contains(": !tt.ptr<f32, 1>, !tt.tensordesc<tensor<16x32xf32>>"),
+            "Expected descriptor type in MLIR:\n{}",
+            mlir
+        );
+        assert!(
+            mlir.contains("tt.descriptor_load") && mlir.contains("-> tensor<16x32xf32>"),
+            "Expected descriptor load in MLIR:\n{}",
+            mlir
+        );
+        assert!(
+            mlir.contains("tt.descriptor_store") && mlir.contains(", tensor<16x32xf32>"),
+            "Expected descriptor store in MLIR:\n{}",
+            mlir
+        );
     }
 
     #[test]
@@ -2116,6 +2969,53 @@ mod tests {
             Box::new(Expr::Int(2)),
         );
         assert_eq!(MlirCompiler::resolve_const_int(&expr), None);
+    }
+
+    #[test]
+    fn test_program_id_axes_emit_xyz() {
+        let mlir = compile_test_kernel(vec![
+            Statement::Let(
+                "pid_x".into(),
+                Expr::Call("triton::program_id".into(), vec![Expr::Int(0)]),
+                None,
+            ),
+            Statement::Let(
+                "pid_y".into(),
+                Expr::Call("triton::program_id".into(), vec![Expr::Int(1)]),
+                None,
+            ),
+            Statement::Let(
+                "pid_z".into(),
+                Expr::Call("triton::program_id".into(), vec![Expr::Int(2)]),
+                None,
+            ),
+        ]);
+
+        assert!(
+            mlir.contains("tt.get_program_id x : i32"),
+            "Expected x-axis program id in MLIR:\n{}",
+            mlir
+        );
+        assert!(
+            mlir.contains("tt.get_program_id y : i32"),
+            "Expected y-axis program id in MLIR:\n{}",
+            mlir
+        );
+        assert!(
+            mlir.contains("tt.get_program_id z : i32"),
+            "Expected z-axis program id in MLIR:\n{}",
+            mlir
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "axis must be 0, 1, or 2")]
+    fn test_program_id_rejects_invalid_axis() {
+        let _mlir = compile_test_kernel(vec![Statement::Let(
+            "pid".into(),
+            Expr::Call("triton::program_id".into(), vec![Expr::Int(3)]),
+            None,
+        )]);
     }
 
     #[test]

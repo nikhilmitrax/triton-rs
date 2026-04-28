@@ -41,6 +41,14 @@ pub struct Arg {
     pub ty: Type,
 }
 
+/// Source location for Rust DSL code that produced an IR statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLocation {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+}
+
 /// A statement in the Triton AST.
 #[derive(Debug, Clone)]
 pub enum Statement {
@@ -51,6 +59,7 @@ pub enum Statement {
     If(Expr, Vec<Statement>, Vec<Statement>),
     For(String, Box<Expr>, Vec<Statement>),
     While(Expr, Vec<Statement>),
+    WithSourceLocation(Box<Statement>, SourceLocation),
 }
 
 /// An expression block or terminal node in the Triton AST.
@@ -97,10 +106,16 @@ pub enum Type {
     I64,
     F16,
     BF16,
+    F8E5M2,
+    F8E5M2FNUZ,
+    F8E4M3FN,
+    F8E4M3FNUZ,
+    F8E4M3B11FNUZ,
     F32,
     F64,
     Ptr(Box<Type>, u32), // Box<Type>, addr_space
     Tensor(Vec<usize>, Box<Type>),
+    TensorDesc(Vec<usize>, Box<Type>),
 }
 
 /// A trait that allows runtime extraction of the AST from a device function.

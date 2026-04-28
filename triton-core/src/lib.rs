@@ -9,15 +9,70 @@ use std::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Rem, Shl, Shr, Sub};
 
 pub mod ir;
 
-// ── Placeholder f16 type ─────────────────────────────────────────────
+// ── Placeholder 16-bit float types ───────────────────────────────────
 
-/// Placeholder half-precision float.
+/// Placeholder IEEE half-precision float.
 ///
 /// Exists only so that `Tensor<f16>` can appear in kernel signatures.
 /// The proc-macro reads the generic parameter from the AST; this type
-/// is never actually instantiated at runtime.
-#[derive(Debug, Clone, Copy)]
-pub struct f16;
+/// is represented as the same 16-bit payload that CUDA expects.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct f16(pub u16);
+
+/// Placeholder bfloat16.
+///
+/// Exists only so that `Tensor<bf16>` can appear in kernel signatures.
+/// The proc-macro reads the generic parameter from the AST; this type
+/// is represented as the same 16-bit payload that CUDA expects.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct bf16(pub u16);
+
+// ── Placeholder 8-bit float storage types ────────────────────────────
+
+/// Placeholder FP8 E5M2 storage type.
+///
+/// Mirrors Python Triton's `tl.float8e5` and maps to MLIR `f8E5M2`.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct float8e5(pub u8);
+
+/// Placeholder FP8 E5M2 finite-only unsigned-zero storage type.
+///
+/// Mirrors Python Triton's `tl.float8e5b16` and maps to MLIR `f8E5M2FNUZ`.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct float8e5b16(pub u8);
+
+/// Placeholder FP8 E4M3 NVIDIA storage type.
+///
+/// Mirrors Python Triton's `tl.float8e4nv` and maps to MLIR `f8E4M3FN`.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct float8e4nv(pub u8);
+
+/// Placeholder FP8 E4M3 finite-only unsigned-zero storage type.
+///
+/// Mirrors Python Triton's `tl.float8e4b8` and maps to MLIR `f8E4M3FNUZ`.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct float8e4b8(pub u8);
+
+/// Placeholder legacy FP8 E4M3B11 storage type.
+///
+/// Mirrors Python Triton's `tl.float8e4b15` and maps to MLIR
+/// `f8E4M3B11FNUZ`.
+#[allow(non_camel_case_types)]
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct float8e4b15(pub u8);
 
 // ── Tensor placeholder ───────────────────────────────────────────────
 
@@ -31,6 +86,27 @@ pub struct f16;
 /// kernel signatures compile.
 #[derive(Debug, Clone, Copy)]
 pub struct Tensor<T = f32>(PhantomData<T>);
+
+/// A placeholder tensor descriptor / block pointer.
+///
+/// The proc-macro lowers values of this type to Triton tensor descriptor MLIR
+/// (`!tt.tensordesc<...>`), which is the current upstream representation for
+/// block-level memory accesses.
+#[derive(Debug, Clone, Copy)]
+pub struct TensorDescriptor<T = f32>(PhantomData<T>);
+
+impl<T> Default for TensorDescriptor<T> {
+    fn default() -> Self {
+        TensorDescriptor(PhantomData)
+    }
+}
+
+/// Placeholder trait for values that can seed a tensor descriptor.
+pub trait TensorDescriptorBase<T> {}
+
+impl<T> TensorDescriptorBase<T> for &Tensor<T> {}
+impl<T> TensorDescriptorBase<T> for &mut Tensor<T> {}
+impl<T> TensorDescriptorBase<T> for Tensor<T> {}
 
 impl<T> Tensor<T> {
     /// Dummy expand_dims — inserts a size-1 dimension at the given axis.
@@ -385,7 +461,19 @@ impl<T> PartialOrd for Tensor<T> {
 /// These mirror the `triton::` namespace used in user kernel code.
 /// They do nothing at runtime — the proc-macro reads them from the AST.
 pub mod triton {
-    use super::{PhantomData, Tensor};
+    use super::{PhantomData, Tensor, TensorDescriptor, TensorDescriptorBase};
+
+    /// Precision mode for f32 `dot` inputs.
+    ///
+    /// This maps to Triton MLIR's `inputPrecision` attribute on `tt.dot`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum InputPrecision {
+        Tf32,
+        Tf32x3,
+        Ieee,
+        Bf16x3,
+        Bf16x6,
+    }
 
     /// Returns a dummy program ID for the given axis.
     pub fn program_id(_axis: i32) -> i32 {
@@ -412,6 +500,31 @@ pub mod triton {
     /// Dummy store (no mask).
     pub fn store<T>(_ptr: Tensor<T>, _val: Tensor<T>) {}
 
+    /// Dummy tensor descriptor constructor.
+    ///
+    /// This mirrors modern Triton's `tl.make_tensor_descriptor`, the
+    /// descriptor-based successor to `tl.make_block_ptr`.
+    pub fn make_tensor_descriptor<T, B: TensorDescriptorBase<T>>(
+        _base: B,
+        _shape: &[i32],
+        _strides: &[i64],
+        _block_shape: &[i32],
+    ) -> TensorDescriptor<T> {
+        TensorDescriptor(PhantomData)
+    }
+
+    /// Dummy tensor descriptor load.
+    ///
+    /// Maps to `tt.descriptor_load` in MLIR and returns a block-shaped tensor.
+    pub fn descriptor_load<T>(_desc: TensorDescriptor<T>, _offsets: &[i32]) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy tensor descriptor store.
+    ///
+    /// Maps to `tt.descriptor_store` in MLIR.
+    pub fn descriptor_store<T>(_desc: TensorDescriptor<T>, _offsets: &[i32], _value: Tensor<T>) {}
+
     /// Dummy arange: creates a range [start, end).
     pub fn arange(_start: i32, _end: i32) -> Tensor<i32> {
         Tensor(PhantomData)
@@ -426,6 +539,16 @@ pub mod triton {
 
     /// Dummy dot: matrix multiply a × b, accumulating into c.
     pub fn dot<T>(_a: Tensor<T>, _b: Tensor<T>, _c: Tensor<T>) -> Tensor<T> {
+        Tensor(PhantomData)
+    }
+
+    /// Dummy dot with an explicit input precision mode.
+    pub fn dot_with_input_precision<T>(
+        _a: Tensor<T>,
+        _b: Tensor<T>,
+        _c: Tensor<T>,
+        _input_precision: InputPrecision,
+    ) -> Tensor<T> {
         Tensor(PhantomData)
     }
 

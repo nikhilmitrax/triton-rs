@@ -11,6 +11,7 @@
 
 // MLIR core headers
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
@@ -91,16 +92,7 @@ static int ptx_version_for_cc(int cc) {
     return 75;                 // Turing / Volta
 }
 
-// ─── Main compilation entry point ────────────────────────────────────
-
-CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages, int32_t compute_capability) {
-    (void)num_stages;  // TODO: use for software pipelining pass when available
-    const int kComputeCapability = compute_capability;
-    const int kPtxVersion = ptx_version_for_cc(compute_capability);
-    init_llvm_targets();
-
-    // 1. Set up MLIR context with all required dialects
-    mlir::MLIRContext context;
+static void configure_mlir_context(mlir::MLIRContext& context) {
     context.allowUnregisteredDialects();
 
     // Register standard MLIR dialects
@@ -127,13 +119,78 @@ CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, in
     mlir::registerBuiltinDialectTranslation(context);
     mlir::registerLLVMDialectTranslation(context);
     mlir::registerNVVMDialectTranslation(context);
+}
 
-    // 2. Parse the MLIR text
+static mlir::OwningOpRef<mlir::ModuleOp> parse_triton_module(
+    rust::Str mlir_text,
+    mlir::MLIRContext& context,
+    std::string& mlir_diagnostics
+) {
     auto source_str = llvm::StringRef(mlir_text.data(), mlir_text.size());
-    auto module = mlir::parseSourceString<mlir::ModuleOp>(source_str, &context);
+    llvm::SourceMgr source_mgr;
+    source_mgr.AddNewSourceBuffer(
+        llvm::MemoryBuffer::getMemBufferCopy(source_str, "triton-rs-kernel.mlir"),
+        llvm::SMLoc());
+
+    llvm::raw_string_ostream mlir_diagnostics_os(mlir_diagnostics);
+    mlir::SourceMgrDiagnosticHandler source_mgr_handler(
+        source_mgr, &context, mlir_diagnostics_os);
+    auto module = mlir::parseSourceFile<mlir::ModuleOp>(
+        source_mgr, mlir::ParserConfig(&context));
+    mlir_diagnostics_os.flush();
     if (!module) {
-        throw std::runtime_error("Failed to parse MLIR module");
+        if (mlir_diagnostics.empty()) {
+            mlir_diagnostics = "no MLIR parser diagnostic was produced";
+        }
+        throw std::runtime_error(
+            "Failed to parse MLIR module:\n" + mlir_diagnostics);
     }
+
+    return module;
+}
+
+void validate_triton_mlir(rust::Str mlir_text) {
+    mlir::MLIRContext context;
+    configure_mlir_context(context);
+
+    std::string mlir_diagnostics;
+    (void)parse_triton_module(mlir_text, context, mlir_diagnostics);
+}
+
+// ─── Main compilation entry point ────────────────────────────────────
+
+CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages, int32_t compute_capability) {
+    const int kComputeCapability = compute_capability;
+    const int kPtxVersion = ptx_version_for_cc(compute_capability);
+    init_llvm_targets();
+
+    // 1. Set up MLIR context with all required dialects
+    mlir::MLIRContext context;
+    configure_mlir_context(context);
+
+    // 2. Parse the MLIR text with source-manager diagnostics so Rust callers
+    // get line/column context instead of a generic parse failure.
+    auto source_str = llvm::StringRef(mlir_text.data(), mlir_text.size());
+    llvm::SourceMgr source_mgr;
+    source_mgr.AddNewSourceBuffer(
+        llvm::MemoryBuffer::getMemBufferCopy(source_str, "triton-rs-kernel.mlir"),
+        llvm::SMLoc());
+    std::string mlir_diagnostics;
+    llvm::raw_string_ostream mlir_diagnostics_os(mlir_diagnostics);
+    mlir::SourceMgrDiagnosticHandler source_mgr_handler(
+        source_mgr, &context, mlir_diagnostics_os);
+    auto module = mlir::parseSourceFile<mlir::ModuleOp>(
+        source_mgr, mlir::ParserConfig(&context));
+    if (!module) {
+        mlir_diagnostics_os.flush();
+        if (mlir_diagnostics.empty()) {
+            mlir_diagnostics = "no MLIR parser diagnostic was produced";
+        }
+        throw std::runtime_error(
+            "Failed to parse MLIR module:\n" + mlir_diagnostics);
+    }
+    mlir_diagnostics_os.flush();
+    mlir_diagnostics.clear();
 
     // 2b. Extract kernel name from first public tt.func before lowering
     std::string kernel_name;
@@ -164,6 +221,13 @@ CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, in
     pm.enableVerifier(true);
 
     // ── Phase 1: Triton → TritonGPU ──────────────────────────────────
+    // Upstream CUDA lowers tensor descriptors differently by architecture:
+    // pre-Hopper targets do not have TMA, so descriptors are rewritten back
+    // into pointer/mask based loads and stores before TritonGPU conversion.
+    if (kComputeCapability / 10 < 9) {
+        pm.addPass(mlir::triton::createTritonRewriteTensorDescriptorToPointer());
+    }
+
     // Assigns blocked/sliced layouts to tensor operations
     std::string target = "cuda:" + std::to_string(kComputeCapability);
     mlir::triton::ConvertTritonToTritonGPUOptions ttgOptions;
@@ -172,6 +236,27 @@ CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, in
     ttgOptions.threadsPerWarp = kThreadsPerWarp;
     ttgOptions.numCTAs = kNumCTAs;
     pm.addPass(mlir::triton::createConvertTritonToTritonGPU(ttgOptions));
+
+    if (kComputeCapability / 10 >= 9) {
+        pm.addPass(mlir::triton::nvidia_gpu::createTritonNvidiaGPUOptimizeDescriptorEncodingPass());
+    }
+
+    // Software pipelining: assign load latencies, schedule loop stages, then
+    // expand the scheduled loops. `num_stages` comes from launch config /
+    // autotune and must affect the compiler pipeline, not just block_dim.
+    mlir::triton::gpu::TritonGPUAssignLatenciesOptions latencyOptions;
+    latencyOptions.numStages = num_stages;
+    pm.addPass(mlir::triton::gpu::createTritonGPUAssignLatencies(latencyOptions));
+    pm.addPass(mlir::triton::gpu::createTritonGPUScheduleLoops());
+
+    mlir::triton::gpu::TritonGPUPipelineOptions pipelineOptions;
+    pipelineOptions.numStages = num_stages;
+    pipelineOptions.dumpIntermediateSteps = false;
+    pm.addPass(mlir::triton::gpu::createTritonGPUPipeline(pipelineOptions));
+
+    if (kComputeCapability / 10 >= 9) {
+        pm.addPass(mlir::triton::nvidia_gpu::createTritonNvidiaGPUTMALoweringPass());
+    }
 
     // ── Phase 2: TritonGPU → LLVM dialect (NVIDIA backend) ──────────
     // Following the exact pass ordering from
@@ -212,12 +297,20 @@ CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, in
     pm.addPass(mlir::createReconcileUnrealizedCastsPass());
 
     if (mlir::failed(pm.run(*module))) {
+        mlir_diagnostics_os.flush();
+
         // Dump the module for debugging
         std::string mod_str;
         llvm::raw_string_ostream os(mod_str);
         module->print(os);
+
+        std::string message = "Triton MLIR pass pipeline failed.";
+        if (!mlir_diagnostics.empty()) {
+            message += "\n\nPass diagnostics:\n" + mlir_diagnostics;
+        }
+        message += "\n\nModule state:\n" + mod_str;
         throw std::runtime_error(
-            "Triton MLIR pass pipeline failed. Module state:\n" + mod_str);
+            message);
     }
 
     // 4. Query shared memory size from the ttg.shared module attribute
