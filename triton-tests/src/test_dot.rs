@@ -57,6 +57,33 @@ pub fn kernel_dot_single_tile<const BLOCK_M: i32, const BLOCK_N: i32, const BLOC
     triton::store(c_ptrs, result);
 }
 
+/// Compile-only dot variant that requests TF32 tensor-core input precision.
+#[kernel]
+#[allow(non_snake_case, unused_variables, dead_code)]
+pub fn kernel_dot_input_precision_tf32<
+    const BLOCK_M: i32,
+    const BLOCK_N: i32,
+    const BLOCK_K: i32,
+>(
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    stride_am: i32,
+    stride_bk: i32,
+) {
+    let offs_m = triton::arange(0, BLOCK_M);
+    let offs_n = triton::arange(0, BLOCK_N);
+    let offs_k = triton::arange(0, BLOCK_K);
+
+    let a_ptrs = a + offs_m.expand_dims(1) * stride_am + offs_k.expand_dims(0);
+    let a_tile = triton::load(a_ptrs);
+    let b_ptrs = b + offs_k.expand_dims(1) * stride_bk + offs_n.expand_dims(0);
+    let b_tile = triton::load(b_ptrs);
+    let acc = triton::zeros::<f32>(BLOCK_M, BLOCK_N);
+
+    let result =
+        triton::dot_with_input_precision(a_tile, b_tile, acc, triton::InputPrecision::Tf32);
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Tests
 // ═══════════════════════════════════════════════════════════════════════
@@ -74,6 +101,23 @@ fn cpu_matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
         }
     }
     c
+}
+
+#[test]
+fn test_dot_with_input_precision_tf32_mlir() {
+    let ast = kernel_dot_input_precision_tf32Launcher::<16, 16, 16>::compile();
+    let mlir = triton_backend::ir_compiler::MlirCompiler::new().compile(&ast);
+
+    assert!(
+        mlir.contains("tt.dot"),
+        "Expected tt.dot in MLIR:\n{}",
+        mlir
+    );
+    assert!(
+        mlir.contains("inputPrecision = tf32"),
+        "Expected explicit TF32 input precision in MLIR:\n{}",
+        mlir
+    );
 }
 
 /// 16×16 matmul with K=16 (minimum for f32 on most CUDA hardware).

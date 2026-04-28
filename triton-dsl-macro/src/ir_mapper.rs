@@ -1,5 +1,6 @@
-use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote, quote_spanned};
+use syn::spanned::Spanned;
 use syn::{Expr, ItemFn, Stmt, Type};
 
 /// Maps a `syn::ItemFn` into a TokenStream that constructs a `triton_core::ir::FunctionAST`
@@ -132,10 +133,30 @@ fn map_type(ty: &Type) -> TokenStream {
             let last_seg = type_path.path.segments.last().unwrap();
             let ident = &last_seg.ident;
 
-            if ident == "i32" {
+            if ident == "bool" {
+                return quote! { ::triton_core::ir::Type::I1 };
+            } else if ident == "i32" {
                 return quote! { ::triton_core::ir::Type::I32 };
+            } else if ident == "i64" {
+                return quote! { ::triton_core::ir::Type::I64 };
+            } else if ident == "f16" {
+                return quote! { ::triton_core::ir::Type::F16 };
+            } else if ident == "bf16" {
+                return quote! { ::triton_core::ir::Type::BF16 };
+            } else if ident == "float8e5" {
+                return quote! { ::triton_core::ir::Type::F8E5M2 };
+            } else if ident == "float8e5b16" {
+                return quote! { ::triton_core::ir::Type::F8E5M2FNUZ };
+            } else if ident == "float8e4nv" {
+                return quote! { ::triton_core::ir::Type::F8E4M3FN };
+            } else if ident == "float8e4b8" {
+                return quote! { ::triton_core::ir::Type::F8E4M3FNUZ };
+            } else if ident == "float8e4b15" {
+                return quote! { ::triton_core::ir::Type::F8E4M3B11FNUZ };
             } else if ident == "f32" {
                 return quote! { ::triton_core::ir::Type::F32 };
+            } else if ident == "f64" {
+                return quote! { ::triton_core::ir::Type::F64 };
             } else if ident == "Tensor" {
                 // In Triton MLIR, device arguments are pointers to the underlying element type.
                 // Extract the generic type parameter from Tensor<T>, defaulting to f32.
@@ -146,10 +167,26 @@ fn map_type(ty: &Type) -> TokenStream {
                     }
                 }
                 return quote! { ::triton_core::ir::Type::F32 };
+            } else if ident == "TensorDescriptor" {
+                // Kernel signatures usually receive raw Tensor<T> pointers and
+                // construct descriptors inside the body. This fallback exists
+                // for compile-only IR plumbing where a descriptor appears as a
+                // typed argument; block shape is unknown at signature mapping.
+                let inner_mapped =
+                    if let syn::PathArguments::AngleBracketed(ab) = &last_seg.arguments {
+                        if let Some(syn::GenericArgument::Type(inner_ty)) = ab.args.first() {
+                            map_type(inner_ty)
+                        } else {
+                            quote! { ::triton_core::ir::Type::F32 }
+                        }
+                    } else {
+                        quote! { ::triton_core::ir::Type::F32 }
+                    };
+                return quote! {
+                    ::triton_core::ir::Type::TensorDesc(vec![], Box::new(#inner_mapped))
+                };
             } else if ident == "usize" {
                 return quote! { ::triton_core::ir::Type::I32 }; // Simplification
-            } else if ident == "bool" {
-                return quote! { ::triton_core::ir::Type::I1 };
             }
             quote! { ::triton_core::ir::Type::Void }
         }
@@ -162,8 +199,33 @@ fn map_type(ty: &Type) -> TokenStream {
     }
 }
 
+fn with_source_location(
+    stmt_span: Span,
+    stmt_tokens: TokenStream,
+    deps: Vec<String>,
+) -> (TokenStream, Vec<String>) {
+    let loc_tokens = quote_spanned! {stmt_span=>
+        ::triton_core::ir::SourceLocation {
+            file: file!().to_string(),
+            line: line!() as usize,
+            column: column!() as usize,
+        }
+    };
+
+    (
+        quote! {
+            ::triton_core::ir::Statement::WithSourceLocation(
+                Box::new(#stmt_tokens),
+                #loc_tokens
+            )
+        },
+        deps,
+    )
+}
+
 fn map_stmt(stmt: &Stmt) -> (TokenStream, Vec<String>) {
-    match stmt {
+    let stmt_span = stmt.span();
+    let (stmt_tokens, deps) = match stmt {
         Stmt::Local(local) => {
             let mut var_name = "".to_string();
             if let syn::Pat::Ident(pat_ident) = &local.pat {
@@ -199,7 +261,8 @@ fn map_stmt(stmt: &Stmt) -> (TokenStream, Vec<String>) {
                     var_name = path.path.segments.last().unwrap().ident.to_string();
                 }
                 let (expr_tokens, deps) = map_expr(&expr_assign.right);
-                return (
+                return with_source_location(
+                    stmt_span,
                     quote! { ::triton_core::ir::Statement::Assign(#var_name.to_string(), #expr_tokens) },
                     deps,
                 );
@@ -219,7 +282,8 @@ fn map_stmt(stmt: &Stmt) -> (TokenStream, Vec<String>) {
                     deps.extend(s_deps);
                 }
 
-                return (
+                return with_source_location(
+                    stmt_span,
                     quote! {
                         ::triton_core::ir::Statement::For(
                             #var_name.to_string(),
@@ -257,7 +321,8 @@ fn map_stmt(stmt: &Stmt) -> (TokenStream, Vec<String>) {
                     }
                 }
 
-                return (
+                return with_source_location(
+                    stmt_span,
                     quote! {
                         ::triton_core::ir::Statement::If(
                             #cond_expr,
@@ -288,7 +353,9 @@ fn map_stmt(stmt: &Stmt) -> (TokenStream, Vec<String>) {
             quote! { ::triton_core::ir::Statement::Expr(::triton_core::ir::Expr::Int(0)) },
             vec![],
         ),
-    }
+    };
+
+    with_source_location(stmt_span, stmt_tokens, deps)
 }
 
 /// Try to extract individual elements from an array literal argument.
@@ -320,6 +387,29 @@ fn map_expr(expr: &Expr) -> (TokenStream, Vec<String>) {
         Expr::Path(path) => {
             let ident = path.path.segments.last().unwrap().ident.clone();
             let ident_str = ident.to_string();
+            if path.path.segments.len() >= 2 {
+                let mut segments = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .rev();
+                let variant = segments.next().unwrap_or_default();
+                let ty = segments.next().unwrap_or_default();
+                if ty == "InputPrecision" {
+                    let precision_code = match variant.as_str() {
+                        "Tf32" | "TF32" => Some(0_i64),
+                        "Tf32x3" | "TF32x3" => Some(1_i64),
+                        "Ieee" | "IEEE" => Some(2_i64),
+                        "Bf16x3" | "BF16x3" => Some(3_i64),
+                        "Bf16x6" | "BF16x6" => Some(4_i64),
+                        _ => None,
+                    };
+                    if let Some(code) = precision_code {
+                        return (quote! { ::triton_core::ir::Expr::Int(#code) }, deps);
+                    }
+                }
+            }
             // SCREAMING_SNAKE_CASE indicates an outer constant (e.g. BLOCK_SIZE)
             if ident_str.to_uppercase() == ident_str && ident_str.len() > 1 {
                 quote! { ::triton_core::ir::Expr::Int((#ident) as i64) }
@@ -486,6 +576,11 @@ fn map_expr(expr: &Expr) -> (TokenStream, Vec<String>) {
                             "f32" => 32,
                             "f64" => 64,
                             "bf16" => 17,
+                            "float8e5" => 852,
+                            "float8e5b16" => 853,
+                            "float8e4nv" => 843,
+                            "float8e4b8" => 844,
+                            "float8e4b15" => 845,
                             "i32" => 320,
                             "i64" => 640,
                             _ => 32, // default to f32

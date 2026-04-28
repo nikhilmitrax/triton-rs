@@ -7,58 +7,62 @@ Rust DSL  →  proc-macro  →  MLIR  →  Triton compiler (C++ FFI)  →  PTX  
 ```
 
 ## Status
-- Feature complete for basic use cases, upto and including being able to write and compile flash attention. (See `examples/`)
-- The API surface area probably needs some refactor.
-    - There is currently no ergonomic way to distribute/import 'partial' kernels. (`triton_module` is redistributable)
-    - No real "JIT". The kernels are converted to PTX at compile-time. (This is debatable as I consider it an advantage for large-scale deployments to pre-compile the kernels)
-    - `triton_module` is a bit clunky an interface. 
+- Feature complete for basic use cases, up to and including flash attention. (See `examples/`)
+- Kernels are written as normal Rust functions with `#[kernel]`.
+- Device helpers use `#[device_fn]`.
+- PTX is generated on demand and cached in-process.
+- API surface is still moving.
 - For production use case, I recommend people currently look at https://github.com/NVlabs/cutile-rs as the safer bet right now.
 
  
 ## What is this?
 
-`triton-rs` lets you write Triton GPU kernels entirely in Rust. A `triton_module!` proc-macro walks your Rust AST at compile time and emits Triton-dialect MLIR. At runtime, the MLIR is compiled to PTX through the real Triton C++ compiler via FFI, then launched on GPU through [`cudarc`](https://github.com/coreylowman/cudarc).
+`triton-rs` lets you write Triton GPU kernels entirely in Rust. A `#[kernel]` proc-macro walks your Rust AST and emits Triton-dialect MLIR. The MLIR is compiled to PTX through the real Triton C++ compiler via FFI, then launched on GPU through [`cudarc`](https://github.com/coreylowman/cudarc).
 
 No Python. No code generation scripts. Just Rust.
 
 ```rust
 use triton_core::{Tensor, triton};
-use triton_dsl_macro::triton_module;
+use triton_dsl_macro::kernel;
 
 #[allow(non_snake_case, unused_variables, unused_attributes)]
-triton_module! {
-    #[kernel(BLOCK_SIZE = 1024)]
-    fn vector_add(
-        x: &Tensor, y: &Tensor, z: &mut Tensor, N: i32
-    ) {
-        let pid = triton::program_id(0);
-        let offs = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
-        let mask = offs < N;
+#[kernel]
+fn vector_add<const BLOCK_SIZE: i32>(
+    x: &Tensor<f32>,
+    y: &Tensor<f32>,
+    z: &mut Tensor<f32>,
+    n: i32,
+) {
+    let pid = triton::program_id(0);
+    let offs = pid * BLOCK_SIZE + triton::arange(0, BLOCK_SIZE);
+    let mask = offs < n;
 
-        let a = triton::load_masked(x + offs, mask);
-        let b = triton::load_masked(y + offs, mask);
-        triton::store_masked(z + offs, a + b, mask);
-    }
+    let a = triton::load_masked(x + offs, mask);
+    let b = triton::load_masked(y + offs, mask);
+    triton::store_masked(z + offs, a + b, mask);
 }
 ```
 
-The macro generates a `VectorAddLauncher` struct with a type-safe `launch()` method — PTX compilation, caching, scratch buffer management, and kernel dispatch are all handled automatically.
+The macro generates a `vector_addLauncher::<BLOCK_SIZE>` struct with `compile()`, `compile_ptx()`, `launch()`, and `launch_with_config()` methods. PTX compilation, caching, scratch buffers, and kernel dispatch are handled automatically.
 
 ## Features
 
 | Feature | Details |
 |---|---|
-| **Type system** | Generic tensors (`Tensor<f32>`, `Tensor<f16>`, `Tensor<i32>`), compile-time shape inference, type mismatch detection |
-| **Arithmetic** | Full scalar/tensor ops with auto-splat (scalar→tensor) and auto-broadcast (NumPy-style) |
-| **Memory** | `tt.load`, `tt.store` with mask support, pointer arithmetic via `tt.addptr` |
+| **Frontend** | `#[kernel]` entry points, `#[device_fn]` helpers, generated launcher structs |
+| **Types** | `Tensor<T>`, `f16`, `bf16`, FP8 storage types, `i32`, `i64`, `f32`, `f64` |
+| **Arithmetic** | Scalar/tensor ops, comparisons, bitwise ops, shifts, auto-splat, auto-broadcast |
+| **Memory** | `load`, `store`, masked variants, pointer arithmetic, tensor descriptors |
 | **Control flow** | `scf.for` loops with SSA iter_args for loop-carried state |
-| **Math** | `exp`, `log`, `sqrt`, `maximum`, `where_` — mapped to MLIR `math`/`arith` dialects |
-| **Reductions** | `sum`, `max` → `tt.reduce` with inline combination regions |
-| **Shape ops** | `expand_dims`, `splat`, `broadcast`, `trans` |
-| **Dot products** | `tt.dot` for matrix multiplication tiles |
-| **Tuning** | `num_warps`, `num_stages` as kernel attributes |
+| **Math** | `exp`, `log`, `sqrt`, `sin`, `cos`, `tanh`, `relu`, `sigmoid`, `maximum`, `minimum`, `abs`, `floor_div`, `where_` |
+| **Reductions** | `sum`, `max` lowering to `tt.reduce` |
+| **Shape ops** | `expand_dims`, `splat`, `trans`, `reshape`, `permute` |
+| **Dot products** | `dot`, `dot_with_input_precision` (`tf32`, `tf32x3`, `ieee`, `bf16x3`, `bf16x6`) |
+| **Grids** | `program_id(0/1/2)` and 3-D launcher grids |
+| **Atomics** | `atomic_add`, `atomic_max` |
+| **Tuning** | `launch_with_config()`, `autotune!`, `num_warps`, `num_stages` |
 | **Compute capability** | Auto-detected at runtime (or override via `TRITON_COMPUTE_CAPABILITY`) |
-| **Launcher codegen** | Auto-generated structs with type-safe `launch()`, built-in PTX caching, scratch buffer detection |
+| **Validation** | Native MLIR parse/verify path and source-context compiler errors |
 
 ## Prerequisites
 
@@ -95,20 +99,20 @@ cargo run --example matmul --release
 
 ```
 triton-rs/
-├── triton-core/          Placeholder types (Tensor<T>, triton::*) for Rust compilation
-├── triton-dsl-macro/     Proc-macro — AST walker, type system, MLIR code generation
+├── triton-core/          Placeholder types (Tensor<T>, TensorDescriptor<T>, triton::*)
+├── triton-dsl-macro/     Proc-macros — AST walker, type system, IR generation
 ├── triton-sys/           C++ FFI bridge — links against libtriton, runs MLIR → PTX pipeline
-├── triton-backend/       Safe Rust wrapper — compile_or_get() with thread-safe caching
-├── examples/             End-to-end GPU examples (matmul, vector_add, polynomial, math_ops)
+├── triton-backend/       Safe Rust wrapper — MLIR emission, validation, caching, autotune
+├── examples/             End-to-end GPU examples
 ├── build_triton.sh       Builds the Triton compiler from source
 └── install_deps.sh       Installs system dependencies
 ```
 
-**Frontend:** The `triton_module!` proc-macro parses Rust via `syn`, resolves types and constants, and emits Triton-dialect MLIR text.
+**Frontend:** The `#[kernel]` and `#[device_fn]` proc-macros parse Rust via `syn`, resolve types and constants, and build a small Triton IR.
 
-**Backend:** A C++ bridge parses the MLIR, runs the full Triton optimization pipeline (TritonGPU layouts, coalescing, pipelining, shared memory allocation), and lowers to PTX via LLVM's NVPTX backend.
+**Backend:** The Rust backend emits Triton-dialect MLIR. A C++ bridge parses it, runs the full Triton optimization pipeline (TritonGPU layouts, coalescing, pipelining, shared memory allocation), and lowers to PTX via LLVM's NVPTX backend.
 
-**Execution:** The auto-generated launcher struct handles PTX caching, CUDA module loading, scratch buffer detection (via PTX `.param` parsing), and kernel dispatch — all through `cudarc`.
+**Execution:** The auto-generated launcher handles PTX caching, CUDA module loading, scratch buffer detection (via PTX `.param` parsing), 3-D grids, and kernel dispatch — all through `cudarc`.
 
 ## Examples
 
@@ -119,6 +123,10 @@ triton-rs/
 | `vector_add` | Masked element-wise add (safe for any N) |
 | `polynomial` | Polynomial evaluation with math ops |
 | `math_ops` | `exp`, `sqrt`, `maximum` end-to-end |
+| `softmax` | Row-wise softmax |
+| `flash_attention` | `#[device_fn]`, dot, reductions, masking |
+| `debug_barrier` | Explicit GPU barrier |
+| `matmul_bias_autotune` | `autotune!` over launch configs |
 
 Run any example:
 ```bash

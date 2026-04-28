@@ -22,4 +22,10 @@ struct CompilationResult;
 /// @throws                     std::runtime_error on compilation failure.
 CompilationResult compile_triton_mlir(rust::Str mlir_text, int32_t num_warps, int32_t num_stages, int32_t compute_capability);
 
+/// Parse and verify Triton-dialect MLIR without lowering it to PTX.
+///
+/// @param mlir_text            MLIR module text containing Triton dialect ops.
+/// @throws                     std::runtime_error on parser or verifier failure.
+void validate_triton_mlir(rust::Str mlir_text);
+
 #endif // TRITON_BRIDGE_H
